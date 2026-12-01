@@ -11,7 +11,7 @@ import sqlite3
 from .errors import DCInsideError
 
 DEFAULT_REVIEW_POSTS = 100
-MAX_REVIEW_POSTS = 100_000
+MAX_REVIEW_POSTS = 1_000_000
 
 
 def default_db_path() -> Path:

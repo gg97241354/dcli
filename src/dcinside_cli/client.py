@@ -16,6 +16,7 @@ from .parsing import (
     BASE_URL, Entry, legacy_comments, number, parse_comment_payload,
     parse_entries, parse_post, soup_of,
 )
+from .review_db import MAX_REVIEW_POSTS
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -114,12 +115,12 @@ class Client:
     def review_entries(self, gallery: str, limit: int = 100) -> list[Entry]:
         """Read the newest bounded window, excluding pinned notice rows."""
         validate_gallery(gallery)
-        if limit < 1 or limit > 100_000:
-            raise DCInsideError("수집 범위는 1~100,000개 글이어야 합니다.")
+        if limit < 1 or limit > MAX_REVIEW_POSTS:
+            raise DCInsideError(f"수집 범위는 1~{MAX_REVIEW_POSTS:,}개 글이어야 합니다.")
         entries: list[Entry] = []
         seen: set[int] = set()
         started = time.perf_counter()
-        max_pages = min(5_000, max(500, (limit + 19) // 20))
+        max_pages = min(50_000, max(500, (limit + 19) // 20))
         for page in range(1, max_pages + 1):
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise DCInsideError("조회를 취소했습니다.")
