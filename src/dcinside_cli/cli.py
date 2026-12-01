@@ -201,21 +201,50 @@ def show_review_matches(matches: list[dict], source_gallery: str, target_gallery
     if not matches:
         print("일치하는 식별 코드와 글이 없습니다.")
         return
-    table = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
-    table.add_column("식별 코드", no_wrap=True)
-    table.add_column(f"{source_gallery} 글번호", overflow="fold")
-    table.add_column(f"{target_gallery} 글번호", justify="right")
-    table.add_column("대상 글 제목", ratio=2, overflow="fold")
+    table = Table(box=box.SIMPLE_HEAD, expand=False, padding=(0, 1))
+    table.add_column("식별 코드", no_wrap=True, max_width=24, overflow="ellipsis")
+    table.add_column(f"{source_gallery} 글번호", max_width=32, overflow="fold")
+    table.add_column(f"{target_gallery} 글번호", max_width=12, overflow="fold")
+    table.add_column("대상 글 제목", max_width=80, overflow="fold")
     for item in matches:
-        title = " ".join(safe_text(item["target_title"]).split())
+        target_posts = item.get("target_posts")
+        if target_posts is None:
+            target_posts = [{"post_id": item["target_post_id"], "title": item["target_title"]}]
+        unique_target_posts = {}
+        for post in target_posts:
+            unique_target_posts.setdefault(int(post["post_id"]), post)
+        target_posts = list(unique_target_posts.values())
+        source_post_ids = list(dict.fromkeys(int(post_id) for post_id in item["source_post_ids"]))
+        target_ids = "\n".join(str(post["post_id"]) for post in target_posts)
+        titles = "\n".join(" ".join(safe_text(post["title"]).split()) for post in target_posts)
         table.add_row(
             safe_text(item["user_id"]),
-            ", ".join(str(post_id) for post_id in item["source_post_ids"]),
-            str(item["target_post_id"]),
-            Text(title, overflow="fold"),
+            ", ".join(str(post_id) for post_id in source_post_ids),
+            target_ids,
+            Text(titles, overflow="fold"),
         )
-    Console(width=shutil.get_terminal_size((120, 24)).columns, color_system=None).print(table)
-    print(f"\n{len(matches)}개 대상 글 일치")
+    width = min(shutil.get_terminal_size((120, 24)).columns, 120)
+    Console(width=width, color_system=None).print(table)
+    target_count = 0
+    for item in matches:
+        target_posts = item.get("target_posts")
+        if target_posts is None:
+            target_posts = [{"post_id": item["target_post_id"]}]
+        target_count += len({int(post["post_id"]) for post in target_posts})
+    print(f"\n{len(matches)}개 식별 코드 · {target_count}개 대상 글 일치")
+
+
+def review_source_index(records: list[dict]) -> dict[str, list[int]]:
+    post_ids_by_user: dict[str, set[int]] = {}
+    for record in records:
+        user_id = str(record.get("user_id") or "").strip()
+        if not user_id:
+            continue
+        post_ids_by_user.setdefault(user_id, set()).add(int(record["post_id"]))
+    return {
+        user_id: sorted(post_ids, reverse=True)
+        for user_id, post_ids in post_ids_by_user.items()
+    }
 
 
 def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
@@ -232,9 +261,7 @@ def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
             cursor = max((entry.post_id for entry in baseline), default=0)
             store.set_watch_cursor(args.source_gallery, args.target_gallery, cursor)
 
-        source_posts: dict[str, list[int]] = {}
-        for record in store.list_gallery(args.source_gallery):
-            source_posts.setdefault(record["user_id"], []).append(record["post_id"])
+        source_posts = review_source_index(store.list_gallery(args.source_gallery))
         if args.json:
             print(json.dumps({
                 "event": "watch_started",
@@ -265,19 +292,18 @@ def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
                 next_poll_at = poll_started + args.interval
                 continue
 
-            source_posts = {}
-            for record in store.list_gallery(args.source_gallery):
-                source_posts.setdefault(record["user_id"], []).append(record["post_id"])
+            source_posts = review_source_index(store.list_gallery(args.source_gallery))
             for entry in sorted(new_entries, key=lambda item: item.post_id):
-                if not entry.user_id or entry.user_id not in source_posts:
+                user_id = (entry.user_id or "").strip()
+                if not user_id or user_id not in source_posts:
                     continue
                 match = {
                     "source_gallery": args.source_gallery,
-                    "source_post_ids": source_posts[entry.user_id],
+                    "source_post_ids": source_posts[user_id],
                     "target_gallery": args.target_gallery,
                     "target_post_id": entry.post_id,
                     "target_title": entry.title,
-                    "user_id": entry.user_id,
+                    "user_id": user_id,
                 }
                 if args.json:
                     print(json.dumps({"event": "match", **match}, ensure_ascii=False), flush=True)
@@ -346,9 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not source_records:
                     matches = []
                 else:
-                    source_posts: dict[str, list[int]] = {}
-                    for record in source_records:
-                        source_posts.setdefault(record["user_id"], []).append(record["post_id"])
+                    source_posts = review_source_index(source_records)
                     progress = SearchProgress()
                     try:
                         with Client() as client:
@@ -356,20 +380,25 @@ def main(argv: list[str] | None = None) -> int:
                             target_entries = client.review_entries(args.target_gallery, limit=count)
                     finally:
                         progress.finish()
-                    matches = []
+                    matches_by_user: dict[str, dict] = {}
                     seen_target_posts = set()
                     for entry in target_entries:
-                        if not entry.user_id or entry.user_id not in source_posts or entry.post_id in seen_target_posts:
+                        user_id = (entry.user_id or "").strip()
+                        if not user_id or user_id not in source_posts or entry.post_id in seen_target_posts:
                             continue
                         seen_target_posts.add(entry.post_id)
-                        matches.append({
-                            "source_gallery": args.source_gallery,
-                            "source_post_ids": source_posts[entry.user_id],
-                            "target_gallery": args.target_gallery,
-                            "target_post_id": entry.post_id,
-                            "target_title": entry.title,
-                            "user_id": entry.user_id,
-                        })
+                        match = matches_by_user.get(user_id)
+                        if match is None:
+                            match = {
+                                "source_gallery": args.source_gallery,
+                                "source_post_ids": source_posts[user_id],
+                                "target_gallery": args.target_gallery,
+                                "target_posts": [],
+                                "user_id": user_id,
+                            }
+                            matches_by_user[user_id] = match
+                        match["target_posts"].append({"post_id": entry.post_id, "title": entry.title})
+                    matches = list(matches_by_user.values())
                 if args.json:
                     print(json.dumps(matches, ensure_ascii=False, indent=2))
                 else:

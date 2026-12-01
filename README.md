@@ -166,7 +166,7 @@ CLI `post`와 본문 검색은 이미지 파일을 다운로드하지 않습니�
 제목+내용·댓글 검색은 지정 범위의 글을 개별 조회하므로 목록 검색보다 오래 걸릴 수 있습니다.
 이 단계에서는 처리한 글 수와 `글/s`도 표시합니다. 검색 범위는 검색 결과 페이지가 아닌 지정한 원래 갤러리 페이지입니다.
 
-## 로컬 공개 식별 코드 인덱스 (0.6.5)
+## 로컬 공개 식별 코드 인덱스 (0.6.6)
 
 특정 갤러리의 최근 공개 게시글 최대 100개를 읽고, 목록에 고정 계정 식별 코드가 공개된 글만 로컬 SQLite에 기록합니다.
 
@@ -196,7 +196,8 @@ DB에는 갤러리 코드, 글번호, 공개된 고닉 식별 코드만 저장�
 
 `compare 갤러리1 갤러리2`는 갤러리1에서 로컬로 수집한 식별 코드와 갤러리2의 최신 글을 대조합니다.
 `--count N`으로 갤러리2에서 확인할 글 수를 지정하며, 생략하면 설정한 최대 수집 글 수를 사용합니다.
-결과에는 일치한 식별 코드, 갤러리1의 저장된 글번호, 갤러리2의 글번호·제목이 표시됩니다.
+결과는 앞뒤 공백을 정리한 식별 코드당 한 행으로 묶습니다. 같은 글번호는 한 번만 표시하며,
+갤러리1의 저장 글번호와 갤러리2에서 일치한 모든 글번호·제목을 함께 표시합니다.
 갤러리2의 글 내용은 저장하지 않으며, 확인이 필요하면 `dcinside post 갤러리2 글번호`로 읽을 수 있습니다.
 식별 코드는 공개된 고닉 코드만 정확히 대조합니다. 유동글 옵션은 없고 유동 식별 정보도 저장하지 않습니다.
 비교 결과는 `dcinside review compare programming aoegame --json`처럼 JSON으로 받을 수 있습니다.
@@ -224,8 +225,8 @@ dcinside review watch programming aoegame --json
 
 목록·검색 결과는 다음 형태의 배열입니다. `post_id`와 `page`는 정수이며,
 식별할 수 없는 `user_id`와 말머리가 없는 `subject`는 `null`입니다. 결과가 없으면 빈 배열 `[]`입니다.
-`review compare --json`도 배열을 반환하며 각 항목은 `source_gallery`, `source_post_ids`,
-`target_gallery`, `target_post_id`, `target_title`, `user_id`를 가집니다.
+`review compare --json`은 식별 코드마다 한 항목을 반환합니다. 항목은 `source_gallery`, `source_post_ids`,
+`target_gallery`, `user_id`, `target_posts`를 가집니다. `target_posts`는 `{ "post_id": 번호, "title": "제목" }` 객체 배열입니다.
 `review watch --json`은 한 줄마다 `watch_started`, `match`, `poll_error` 중 하나의 JSON 객체를 출력하는 JSON Lines 형식입니다.
 
 ```json
