@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dcinside-local-cli"
+version = "0.6.3"
+description = "Read-only DCInside CLI with local review settings and gallery ID comparison"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["requests>=2.31,<3", "beautifulsoup4>=4.12,<5", "lxml>=5,<7", "textual>=8.2.8,<9", "rich>=13.9,<15", "Pillow>=12.1.1,<14"]
+
+[project.scripts]
+dcinside = "dcinside_cli.cli:main"
+dcinside-ui = "dcinside_cli.tui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+

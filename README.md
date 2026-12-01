@@ -17,11 +17,7 @@ py -3.11 -m venv .venv
 같은 가상환경의 `python -m dcinside_cli`도 사용할 수 있습니다.
 Linux/macOS에서는 `.venv/bin/python -m pip install .` 후 `.venv/bin/dcinside`로 실행합니다.
 
-Windows용 단일 실행 파일은 `dist\dcinside.exe`입니다. Python 설치 없이 아래처럼 실행할 수 있습니다.
-
-```powershell
-.\dist\dcinside.exe --help
-```
+소스 저장소에는 사전 빌드한 Windows 실행 파일을 포함하지 않습니다. 위의 Python 설치 방법을 사용하세요.
 
 ## 대화형 UI 실행
 
