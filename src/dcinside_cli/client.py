@@ -147,6 +147,58 @@ class Client:
             )
         return entries[:limit]
 
+    def review_entries_after(self, gallery: str, after_post_id: int) -> list[Entry]:
+        """Read non-notice posts newer than a saved post-number cursor."""
+        validate_gallery(gallery)
+        if type(after_post_id) is not int or after_post_id < 0:
+            raise DCInsideError("감시 기준 글번호가 올바르지 않습니다.")
+        max_pages = 5_000
+        for attempt in range(3):
+            entries: list[Entry] = []
+            seen: set[int] = set()
+            first = parse_entries(self._page(gallery, "lists", page=1).text, gallery, 1)
+            first_ids = [entry.post_id for entry in first if not entry.is_notice]
+            observed_latest = max(first_ids, default=0)
+            if not first:
+                return entries
+            completed = False
+            for page in range(1, max_pages + 1):
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise DCInsideError("조회를 취소했습니다.")
+                page_entries = first if page == 1 else parse_entries(
+                    self._page(gallery, "lists", page=page).text, gallery, page
+                )
+                if not page_entries:
+                    completed = True
+                    break
+                has_older_post = False
+                for entry in page_entries:
+                    if entry.is_notice:
+                        continue
+                    if entry.post_id <= after_post_id:
+                        has_older_post = True
+                    elif entry.post_id not in seen:
+                        entries.append(entry)
+                        seen.add(entry.post_id)
+                        if len(entries) > 100_000:
+                            raise DCInsideError("새 게시글이 100,000개를 넘어 안전한 감시 조회 한도를 초과했습니다.")
+                if has_older_post:
+                    completed = True
+                    break
+            if not completed:
+                raise DCInsideError(
+                    "새 게시글을 찾는 중 5,000페이지 한도에 도달했습니다. 기준 글번호는 갱신하지 않았습니다."
+                )
+            if page == 1:
+                return entries
+            # New posts can shift offset-based pages during a multi-page catch-up.
+            # Retry the whole scan if the first-page high-watermark moved meanwhile.
+            current = parse_entries(self._page(gallery, "lists", page=1).text, gallery, 1)
+            current_latest = max((entry.post_id for entry in current if not entry.is_notice), default=0)
+            if current_latest == observed_latest:
+                return entries
+        raise DCInsideError("새 글이 계속 올라와 감시 페이지를 안정적으로 읽지 못했습니다. 다음 주기에 다시 확인하세요.")
+
     def search(self, gallery: str, *, title: str | None = None, user_id: str | None = None,
                title_content: str | None = None, nickname: str | None = None, comment: str | None = None,
                start_page: int = 1, end_page: int = 1) -> list[Entry]:

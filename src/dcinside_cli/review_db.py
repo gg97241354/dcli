@@ -76,7 +76,7 @@ class ReviewSettingsStore:
 
 
 class ReviewStore:
-    """Store only gallery code, post number, and publicly exposed fixed ID."""
+    """Store public-ID records and local per-gallery watch cursors."""
 
     def __init__(self, path: str | os.PathLike[str] | None = None):
         self.path = Path(path) if path is not None else default_db_path()
@@ -95,6 +95,14 @@ class ReviewStore:
             self.db.execute(
                 "CREATE INDEX IF NOT EXISTS records_by_gallery_user_post "
                 "ON records(gallery, user_id, post_id DESC)"
+            )
+            self.db.execute(
+                """CREATE TABLE IF NOT EXISTS watch_cursors (
+                    source_gallery TEXT NOT NULL,
+                    target_gallery TEXT NOT NULL,
+                    last_post_id INTEGER NOT NULL CHECK(last_post_id >= 0),
+                    PRIMARY KEY (source_gallery, target_gallery)
+                ) WITHOUT ROWID"""
             )
             self.db.commit()
         except (OSError, sqlite3.Error) as exc:
@@ -156,4 +164,29 @@ class ReviewStore:
             return [dict(row) for row in rows]
         except sqlite3.Error as exc:
             raise DCInsideError(f"로컬 식별 코드 DB를 읽을 수 없습니다: {exc}") from exc
+
+    def watch_cursor(self, source_gallery: str, target_gallery: str) -> int | None:
+        try:
+            row = self.db.execute(
+                "SELECT last_post_id FROM watch_cursors WHERE source_gallery = ? AND target_gallery = ?",
+                (source_gallery, target_gallery),
+            ).fetchone()
+            return int(row["last_post_id"]) if row is not None else None
+        except sqlite3.Error as exc:
+            raise DCInsideError(f"로컬 감시 기준점을 읽을 수 없습니다: {exc}") from exc
+
+    def set_watch_cursor(self, source_gallery: str, target_gallery: str, post_id: int) -> None:
+        if type(post_id) is not int or post_id < 0:
+            raise DCInsideError("감시 기준 글번호가 올바르지 않습니다.")
+        try:
+            with self.db:
+                self.db.execute(
+                    """INSERT INTO watch_cursors(source_gallery, target_gallery, last_post_id)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(source_gallery, target_gallery) DO UPDATE SET
+                       last_post_id = MAX(watch_cursors.last_post_id, excluded.last_post_id)""",
+                    (source_gallery, target_gallery, post_id),
+                )
+        except sqlite3.Error as exc:
+            raise DCInsideError(f"로컬 감시 기준점을 저장할 수 없습니다: {exc}") from exc
 

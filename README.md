@@ -166,7 +166,7 @@ CLI `post`와 본문 검색은 이미지 파일을 다운로드하지 않습니�
 제목+내용·댓글 검색은 지정 범위의 글을 개별 조회하므로 목록 검색보다 오래 걸릴 수 있습니다.
 이 단계에서는 처리한 글 수와 `글/s`도 표시합니다. 검색 범위는 검색 결과 페이지가 아닌 지정한 원래 갤러리 페이지입니다.
 
-## 로컬 공개 식별 코드 인덱스 (0.6.3)
+## 로컬 공개 식별 코드 인덱스 (0.6.4)
 
 특정 갤러리의 최근 공개 게시글 최대 100개를 읽고, 목록에 고정 계정 식별 코드가 공개된 글만 로컬 SQLite에 기록합니다.
 
@@ -177,6 +177,8 @@ dcinside review update programming
 dcinside review list programming
 dcinside review user programming example123
 dcinside review compare programming aoegame --count 200
+dcinside review compare programming aoegame --json
+dcinside review watch programming aoegame --interval 60
 ```
 
 초기 수집 상한은 100개이며 `review settings --max-posts N`으로 1~100,000개 사이에서 바꿀 수 있습니다.
@@ -197,7 +199,13 @@ DB에는 갤러리 코드, 글번호, 공개된 고닉 식별 코드만 저장�
 결과에는 일치한 식별 코드, 갤러리1의 저장된 글번호, 갤러리2의 글번호·제목이 표시됩니다.
 갤러리2의 글 내용은 저장하지 않으며, 확인이 필요하면 `dcinside post 갤러리2 글번호`로 읽을 수 있습니다.
 식별 코드는 공개된 고닉 코드만 정확히 대조합니다. 유동글 옵션은 없고 유동 식별 정보도 저장하지 않습니다.
-JSON 자동화에는 `--json`을 붙일 수 있습니다.
+비교 결과는 `dcinside review compare programming aoegame --json`처럼 JSON으로 받을 수 있습니다.
+신규 글 자동 감시는 `dcinside review watch programming aoegame --interval 60`으로 실행합니다.
+첫 실행은 갤러리2의 현재 최신 글을 기준점으로 저장하고, 그 뒤 새로 올라온 글만 비교합니다.
+감시 기준점은 같은 로컬 DB에 갤러리 조합별로 저장되어 재실행 후 이어집니다.
+감시는 기본 60초 간격(최소 30초)으로 동작하며 `Ctrl+C`로 끝냅니다.
+새 글이 많아도 기존 기준 글번호까지 페이지를 따라가며 처리합니다. 5,000페이지 또는 100,000개 새 글의 안전 한도를 넘으면 기준점을 갱신하지 않습니다.
+`watch --json`은 시작 이벤트와 일치 결과를 한 줄에 JSON 하나씩(JSON Lines) 출력하고, 조회 오류는 `poll_error` 이벤트로 알립니다.
 
 ## JSON과 종료 코드
 
@@ -208,10 +216,15 @@ dcinside list programming --json
 dcinside search programming --user-id example123 --json
 dcinside post programming 123456 --json
 dcinside comments programming 123456 --json
+dcinside review compare programming aoegame --json
+dcinside review watch programming aoegame --json
 ```
 
 목록·검색 결과는 다음 형태의 배열입니다. `post_id`와 `page`는 정수이며,
 식별할 수 없는 `user_id`와 말머리가 없는 `subject`는 `null`입니다. 결과가 없으면 빈 배열 `[]`입니다.
+`review compare --json`도 배열을 반환하며 각 항목은 `source_gallery`, `source_post_ids`,
+`target_gallery`, `target_post_id`, `target_title`, `user_id`를 가집니다.
+`review watch --json`은 한 줄마다 `watch_started`, `match`, `poll_error` 중 하나의 JSON 객체를 출력하는 JSON Lines 형식입니다.
 
 ```json
 [

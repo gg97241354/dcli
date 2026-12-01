@@ -4,6 +4,7 @@ import argparse
 import json
 import shutil
 import sys
+import time
 import unicodedata
 from rich import box
 from rich.console import Console
@@ -32,6 +33,13 @@ def review_count(value: str) -> int:
     result = positive_int(value)
     if result > MAX_REVIEW_POSTS:
         raise argparse.ArgumentTypeError(f"{MAX_REVIEW_POSTS} 이하의 정수여야 합니다.")
+    return result
+
+
+def watch_interval(value: str) -> int:
+    result = positive_int(value)
+    if result < 30:
+        raise argparse.ArgumentTypeError("감시 간격은 사이트 요청 부담을 줄이기 위해 30초 이상이어야 합니다.")
     return result
 
 
@@ -83,6 +91,7 @@ def make_parser() -> argparse.ArgumentParser:
         ("user", "갤러리 안에서 고닉 식별 코드로 글번호 조회"),
         ("settings", "review 수집 상한 설정 조회·변경"),
         ("compare", "저장된 갤러리 식별 코드와 다른 갤러리 최근 글 대조"),
+        ("watch", "다른 갤러리의 새 글을 감시해 저장된 식별 코드와 대조"),
     ]:
         command = review_actions.add_parser(action, help=description, description=description)
         if action == "settings":
@@ -95,6 +104,13 @@ def make_parser() -> argparse.ArgumentParser:
             command.add_argument("--count", type=review_count, metavar="N", help="갤러리2에서 확인할 최근 글 수 (기본: 설정값)")
             command.add_argument("--db", metavar="경로", help="로컬 SQLite 파일 경로")
             command.add_argument("--json", action="store_true", help="JSON으로 출력")
+            continue
+        if action == "watch":
+            command.add_argument("source_gallery", metavar="갤러리1", help="로컬 식별 코드 목록을 가진 갤러리")
+            command.add_argument("target_gallery", metavar="갤러리2", help="새 글을 감시할 갤러리")
+            command.add_argument("--interval", type=watch_interval, default=60, metavar="초", help="새 글 확인 간격 (기본: 60초, 최소: 30초)")
+            command.add_argument("--db", metavar="경로", help="감시 기준점과 식별 코드가 저장된 로컬 SQLite 파일")
+            command.add_argument("--json", action="store_true", help="감시 시작·일치 이벤트를 JSON Lines로 출력")
             continue
         command.add_argument("gallery", metavar="갤러리", help="programming 같은 갤러리 코드")
         command.add_argument("--db", metavar="경로", help="로컬 SQLite 파일 경로")
@@ -205,6 +221,76 @@ def show_review_matches(matches: list[dict], source_gallery: str, target_gallery
     print(f"\n{len(matches)}개 대상 글 일치")
 
 
+def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
+    validate_gallery(args.source_gallery)
+    validate_gallery(args.target_gallery)
+    if args.source_gallery == args.target_gallery:
+        parser.error("감시할 두 갤러리는 서로 달라야 합니다.")
+
+    with ReviewStore(args.db) as store, Client() as client:
+        cursor = store.watch_cursor(args.source_gallery, args.target_gallery)
+        resumed = cursor is not None
+        if cursor is None:
+            baseline = client.review_entries(args.target_gallery, limit=1)
+            cursor = max((entry.post_id for entry in baseline), default=0)
+            store.set_watch_cursor(args.source_gallery, args.target_gallery, cursor)
+
+        source_posts: dict[str, list[int]] = {}
+        for record in store.list_gallery(args.source_gallery):
+            source_posts.setdefault(record["user_id"], []).append(record["post_id"])
+        if args.json:
+            print(json.dumps({
+                "event": "watch_started",
+                "source_gallery": args.source_gallery,
+                "target_gallery": args.target_gallery,
+                "baseline_post_id": cursor,
+                "known_user_ids": len(source_posts),
+                "interval_seconds": args.interval,
+                "resumed": resumed,
+            }, ensure_ascii=False), flush=True)
+        else:
+            mode = "저장된 기준점부터 재개" if resumed else "현재 최신 글을 기준점으로 설정"
+            print(f"{args.source_gallery} → {args.target_gallery} 감시 중 · {mode} · {args.interval}초 간격 · Ctrl+C 종료")
+
+        check_immediately = resumed
+        while True:
+            if not check_immediately:
+                time.sleep(args.interval)
+            check_immediately = False
+            try:
+                new_entries = client.review_entries_after(args.target_gallery, cursor)
+            except DCInsideError as exc:
+                if args.json:
+                    print(json.dumps({"event": "poll_error", "message": str(exc)}, ensure_ascii=False), flush=True)
+                else:
+                    print(f"감시 조회 오류: {safe_text(exc)} · {args.interval}초 후 재시도", file=sys.stderr, flush=True)
+                continue
+
+            source_posts = {}
+            for record in store.list_gallery(args.source_gallery):
+                source_posts.setdefault(record["user_id"], []).append(record["post_id"])
+            for entry in sorted(new_entries, key=lambda item: item.post_id):
+                if not entry.user_id or entry.user_id not in source_posts:
+                    continue
+                match = {
+                    "source_gallery": args.source_gallery,
+                    "source_post_ids": source_posts[entry.user_id],
+                    "target_gallery": args.target_gallery,
+                    "target_post_id": entry.post_id,
+                    "target_title": entry.title,
+                    "user_id": entry.user_id,
+                }
+                if args.json:
+                    print(json.dumps({"event": "match", **match}, ensure_ascii=False), flush=True)
+                else:
+                    print("\n새 글에서 식별 코드가 일치했습니다.")
+                    show_review_matches([match], args.source_gallery, args.target_gallery)
+
+            if new_entries:
+                cursor = max(cursor, max(entry.post_id for entry in new_entries))
+                store.set_watch_cursor(args.source_gallery, args.target_gallery, cursor)
+
+
 class SearchProgress:
     def __init__(self):
         self.tty = sys.stderr.isatty()
@@ -289,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     show_review_matches(matches, args.source_gallery, args.target_gallery)
                 return 0
+            if args.review_action == "watch":
+                return watch_review_matches(args, parser)
             validate_gallery(args.gallery)
             if args.review_action == "update":
                 settings = ReviewSettingsStore().load()
