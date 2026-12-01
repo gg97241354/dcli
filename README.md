@@ -166,7 +166,7 @@ CLI `post`와 본문 검색은 이미지 파일을 다운로드하지 않습니�
 제목+내용·댓글 검색은 지정 범위의 글을 개별 조회하므로 목록 검색보다 오래 걸릴 수 있습니다.
 이 단계에서는 처리한 글 수와 `글/s`도 표시합니다. 검색 범위는 검색 결과 페이지가 아닌 지정한 원래 갤러리 페이지입니다.
 
-## 로컬 공개 식별 코드 인덱스 (0.6.4)
+## 로컬 공개 식별 코드 인덱스 (0.6.5)
 
 특정 갤러리의 최근 공개 게시글 최대 100개를 읽고, 목록에 고정 계정 식별 코드가 공개된 글만 로컬 SQLite에 기록합니다.
 
@@ -178,7 +178,7 @@ dcinside review list programming
 dcinside review user programming example123
 dcinside review compare programming aoegame --count 200
 dcinside review compare programming aoegame --json
-dcinside review watch programming aoegame --interval 60
+dcinside review watch programming aoegame
 ```
 
 초기 수집 상한은 100개이며 `review settings --max-posts N`으로 1~100,000개 사이에서 바꿀 수 있습니다.
@@ -200,11 +200,13 @@ DB에는 갤러리 코드, 글번호, 공개된 고닉 식별 코드만 저장�
 갤러리2의 글 내용은 저장하지 않으며, 확인이 필요하면 `dcinside post 갤러리2 글번호`로 읽을 수 있습니다.
 식별 코드는 공개된 고닉 코드만 정확히 대조합니다. 유동글 옵션은 없고 유동 식별 정보도 저장하지 않습니다.
 비교 결과는 `dcinside review compare programming aoegame --json`처럼 JSON으로 받을 수 있습니다.
-신규 글 자동 감시는 `dcinside review watch programming aoegame --interval 60`으로 실행합니다.
+신규 글 자동 감시는 `dcinside review watch programming aoegame`으로 실행합니다.
 첫 실행은 갤러리2의 현재 최신 글을 기준점으로 저장하고, 그 뒤 새로 올라온 글만 비교합니다.
 감시 기준점은 같은 로컬 DB에 갤러리 조합별로 저장되어 재실행 후 이어집니다.
-감시는 기본 60초 간격(최소 30초)으로 동작하며 `Ctrl+C`로 끝냅니다.
-새 글이 많아도 기존 기준 글번호까지 페이지를 따라가며 처리합니다. 5,000페이지 또는 100,000개 새 글의 안전 한도를 넘으면 기준점을 갱신하지 않습니다.
+감시는 기본 1초 간격으로 동작하며 `--interval 초`로 바꿀 수 있고 `Ctrl+C`로 끝냅니다.
+매 주기에는 최신 목록 첫 페이지만 확인합니다. 새 글이 없으면 추가 페이지나 본문을 요청하지 않습니다.
+새 글이 감지되면 공개 목록에 나온 글번호·식별 코드·제목만 대조하고, 한 번에 새 글이 첫 페이지 분량을 넘은 경우에만 기준 글번호까지 필요한 목록 페이지를 더 읽습니다. 본문과 댓글은 가져오지 않습니다.
+한 회차에서 5,000페이지 또는 100,000개 새 글 한도를 넘으면 기준점을 갱신하지 않습니다.
 `watch --json`은 시작 이벤트와 일치 결과를 한 줄에 JSON 하나씩(JSON Lines) 출력하고, 조회 오류는 `poll_error` 이벤트로 알립니다.
 
 ## JSON과 종료 코드

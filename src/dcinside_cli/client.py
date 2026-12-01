@@ -161,6 +161,10 @@ class Client:
             observed_latest = max(first_ids, default=0)
             if not first:
                 return entries
+            # Quiet polls only inspect the first list page. Older pages are read
+            # only when that page contains posts newer than the saved cursor.
+            if not any(post_id > after_post_id for post_id in first_ids):
+                return entries
             completed = False
             for page in range(1, max_pages + 1):
                 if self.cancel_event is not None and self.cancel_event.is_set():

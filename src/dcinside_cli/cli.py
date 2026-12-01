@@ -37,10 +37,7 @@ def review_count(value: str) -> int:
 
 
 def watch_interval(value: str) -> int:
-    result = positive_int(value)
-    if result < 30:
-        raise argparse.ArgumentTypeError("감시 간격은 사이트 요청 부담을 줄이기 위해 30초 이상이어야 합니다.")
-    return result
+    return positive_int(value)
 
 
 def nonempty(value: str) -> str:
@@ -108,7 +105,7 @@ def make_parser() -> argparse.ArgumentParser:
         if action == "watch":
             command.add_argument("source_gallery", metavar="갤러리1", help="로컬 식별 코드 목록을 가진 갤러리")
             command.add_argument("target_gallery", metavar="갤러리2", help="새 글을 감시할 갤러리")
-            command.add_argument("--interval", type=watch_interval, default=60, metavar="초", help="새 글 확인 간격 (기본: 60초, 최소: 30초)")
+            command.add_argument("--interval", type=watch_interval, default=1, metavar="초", help="새 글 확인 간격 (기본: 1초, 최소: 1초)")
             command.add_argument("--db", metavar="경로", help="감시 기준점과 식별 코드가 저장된 로컬 SQLite 파일")
             command.add_argument("--json", action="store_true", help="감시 시작·일치 이벤트를 JSON Lines로 출력")
             continue
@@ -252,11 +249,12 @@ def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
             mode = "저장된 기준점부터 재개" if resumed else "현재 최신 글을 기준점으로 설정"
             print(f"{args.source_gallery} → {args.target_gallery} 감시 중 · {mode} · {args.interval}초 간격 · Ctrl+C 종료")
 
-        check_immediately = resumed
+        next_poll_at = time.monotonic() if resumed else time.monotonic() + args.interval
         while True:
-            if not check_immediately:
-                time.sleep(args.interval)
-            check_immediately = False
+            delay = next_poll_at - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            poll_started = time.monotonic()
             try:
                 new_entries = client.review_entries_after(args.target_gallery, cursor)
             except DCInsideError as exc:
@@ -264,6 +262,7 @@ def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
                     print(json.dumps({"event": "poll_error", "message": str(exc)}, ensure_ascii=False), flush=True)
                 else:
                     print(f"감시 조회 오류: {safe_text(exc)} · {args.interval}초 후 재시도", file=sys.stderr, flush=True)
+                next_poll_at = poll_started + args.interval
                 continue
 
             source_posts = {}
@@ -289,6 +288,7 @@ def watch_review_matches(args, parser: argparse.ArgumentParser) -> int:
             if new_entries:
                 cursor = max(cursor, max(entry.post_id for entry in new_entries))
                 store.set_watch_cursor(args.source_gallery, args.target_gallery, cursor)
+            next_poll_at = poll_started + args.interval
 
 
 class SearchProgress:
