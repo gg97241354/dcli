@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dcinside-local-cli"
-version = "0.6.7"
-description = "Read-only DCInside CLI with local review indexing, comparison, and new-post monitoring"
+version = "0.6.89"
+description = "DCInside CLI for reading, local review indexing, and gallery moderation"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -18,5 +18,4 @@ dcinside-ui = "dcinside_cli.tui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
 

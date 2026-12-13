@@ -1,4 +1,3 @@
-"""Read-only DCInside command-line client."""
+"""DCInside command-line client."""
 
-__version__ = "0.6.7"
-
+__version__ = "0.6.89"

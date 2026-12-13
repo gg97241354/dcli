@@ -34,7 +34,7 @@ def dccon_is_big(node):
     return 'bigdccon' in node.get('class', []) or node.find_parent(class_='bigdccon_wrap') is not None
 
 
-def parse_comments(payload, gallery, post_id, *, resolve_dccon=None):
+def parse_comments(payload, gallery, post_id, *, resolve_dccon=None, include_user_id=False):
     if "comments" not in payload:
         raise DCInsideError("댓글 응답 구조를 읽을 수 없습니다.")
     raw = payload["comments"]
@@ -54,7 +54,10 @@ def parse_comments(payload, gallery, post_id, *, resolve_dccon=None):
             source = node.get("src") or node.get("data-src") or ""
             if not source and node.find("source"):
                 source = node.find("source").get("src", "")
-            code = parse_qs(urlparse(source).query).get("no", [None])[0]
+            try:
+                code = parse_qs(urlparse(source).query).get("no", [None])[0]
+            except ValueError:
+                code = None
             if code and not re.fullmatch(r"[A-Za-z0-9_-]{1,2048}", code):
                 code = None
             resolved = resolve_dccon(code) if code and resolve_dccon else None
@@ -88,8 +91,11 @@ def parse_comments(payload, gallery, post_id, *, resolve_dccon=None):
             depth = int(item.get("depth") or 0)
         except (TypeError, ValueError):
             depth = 0
-        result.append({"author": author, "text": text, "comment_id": identifier(item.get("no")),
-                       "parent_comment_id": parent, "is_reply": depth > 0 or parent is not None, "dccons": icons,
-                       "is_double_dccon": len(icons) == 2})
+        comment = {"author": author, "text": text, "comment_id": identifier(item.get("no")),
+                   "parent_comment_id": parent, "is_reply": depth > 0 or parent is not None, "dccons": icons,
+                   "is_double_dccon": len(icons) == 2}
+        if include_user_id:
+            uid = item.get("user_id")
+            comment["user_id"] = uid if isinstance(uid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", uid) else None
+        result.append(comment)
     return result
-

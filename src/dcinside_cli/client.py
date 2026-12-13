@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import re
 import time
 from html import unescape
-from threading import Event
+from threading import Event, Lock
 from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from .errors import DCInsideError
+from .errors import DCInsideError, EmptyPageError, EndOfGalleryError
 from .comment_format import is_comment_ad
 from .parsing import (
     BASE_URL, Entry, legacy_comments, number, parse_comment_payload,
@@ -22,6 +24,18 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 )
+FRESH_PAGE_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+
+def format_eta(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}시간 {minutes}분"
+    if minutes:
+        return f"{minutes}분 {seconds}초"
+    return f"{seconds}초"
 
 
 def validate_gallery(gallery: str) -> None:
@@ -29,14 +43,63 @@ def validate_gallery(gallery: str) -> None:
         raise DCInsideError("갤러리는 URL 대신 영문·숫자·밑줄·하이픈으로 된 코드를 입력하세요.")
 
 
+class BoardReadGate:
+    """Share request spacing and a server-response cooldown across watcher lanes."""
+
+    def __init__(self, stopping: Event):
+        self.stopping = stopping
+        self.lock = Lock()
+        self.next_request = 0.0
+        self.cooldown_until = 0.0
+
+    def remaining(self):
+        return max(0.0, self.cooldown_until - time.monotonic())
+
+    def request(self, session, method, url, **kwargs):
+        while not self.stopping.is_set():
+            with self.lock:
+                now = time.monotonic()
+                wait = max(self.next_request, self.cooldown_until) - now
+                if wait <= 0 and not self.stopping.is_set():
+                    self.next_request = now + 1
+                    response = session.request(method, url, **kwargs)
+                    if (response.status_code in {403, 429, 503}
+                        or response.headers.get("cf-mitigated") == "challenge"
+                        or (response.status_code == 200 and not response.content.strip())):
+                        delay = max(60, self.retry_after(response.headers.get("Retry-After")))
+                        self.cooldown_until = time.monotonic() + delay
+                    return response
+            self.stopping.wait(max(0, wait))
+        raise DCInsideError("조회를 취소했습니다.")
+
+    @staticmethod
+    def retry_after(value):
+        if not value:
+            return 0
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                expiry = parsedate_to_datetime(value)
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                return (expiry - datetime.now(timezone.utc)).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                return 0
+
+
 class Client:
-    def __init__(self, session: requests.Session | None = None, timeout: float = 20, cancel_event: Event | None = None):
+    def __init__(self, session: requests.Session | None = None, timeout: float = 20, cancel_event: Event | None = None,
+                 read_gate: BoardReadGate | None = None):
         self.session = session if session is not None else requests.Session()
         self._owns_session = session is None
         self.timeout = timeout
         self.cancel_event = cancel_event
+        self.read_gate = read_gate
         self.progress = None
         self.scan_stats = {}
+        self.comments_truncated = False
+        self.watch_page = ()
         self._dccon_cache = {}
         self.session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "ko-KR,ko;q=0.9"})
         self._routes: dict[str, str] = {}
@@ -59,7 +122,10 @@ class Client:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise DCInsideError("조회를 취소했습니다.")
         try:
-            response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            if self.read_gate is None:
+                response = self.session.request(method, url, timeout=self.timeout, **kwargs)
+            else:
+                response = self.read_gate.request(self.session, method, url, timeout=self.timeout, **kwargs)
             response.raise_for_status()
         except requests.Timeout as exc:
             raise DCInsideError("요청 시간이 초과되었습니다. 잠시 후 다시 시도하세요.") from exc
@@ -70,6 +136,8 @@ class Client:
             raise DCInsideError("디시인사이드에 연결할 수 없습니다. 네트워크와 DNS 설정을 확인하세요.") from exc
         if urlparse(response.url).hostname != "gall.dcinside.com":
             raise DCInsideError("공개 갤러리 밖으로 이동되어 요청을 중단했습니다. 접근 제한을 확인하세요.")
+        if response.headers.get("cf-mitigated") == "challenge":
+            raise DCInsideError("디시인사이드에서 추가 인증을 요구합니다.")
         response.encoding = "utf-8"
         return response
 
@@ -77,19 +145,44 @@ class Client:
         validate_gallery(gallery)
         route = self._routes.get(gallery, "")
         request_params = {"id": gallery, **params}
-        response = self._request("GET", f"{BASE_URL}{route}/board/{operation}/", params=request_params)
-        parsed = urlparse(response.url)
-        match = re.fullmatch(r"(/(?:m|mini)gallery)?/board/(lists|view)/", parsed.path)
-        if match:
-            self._routes[gallery] = match.group(1) or ""
-            # DCInside's major -> minor redirect can discard page/no parameters.
-            # Reapply them to the resolved route before parsing a different page.
+        empty_retry = redirected = False
+        headers = {}
+        while True:
+            url = f"{BASE_URL}{route}/board/{operation}/"
+            response = self._request("GET", url, params=request_params, **headers)
+            parsed = urlparse(response.url)
+            match = re.fullmatch(r"(/mgallery|/mini)?/board/(lists|view)/", parsed.path)
+            if parsed.scheme != "https" or not match or match.group(2) != operation:
+                raise DCInsideError(f"{gallery} 갤러리의 요청한 페이지를 열 수 없습니다.")
             actual = parse_qs(parsed.query)
-            if match.group(2) == operation and any(actual.get(key, [None])[0] != str(value) for key, value in request_params.items()):
-                response = self._request(
-                    "GET", f"{BASE_URL}{self._routes[gallery]}/board/{operation}/", params=request_params
-                )
-        return response
+            if actual.get("id") != [gallery]:
+                raise DCInsideError(f"{gallery} 갤러리 대신 다른 페이지가 열렸습니다.")
+            resolved = match.group(1) or ""
+            # A normal gallery redirect can omit the requested page or post number.
+            if any(actual.get(key, ["1"] if key == "page" else []) != [str(value)] for key, value in params.items()):
+                if redirected:
+                    requested_page = int(params.get("page", 1))
+                    actual_pages = actual.get("page", ["1"])
+                    actual_page = int(actual_pages[0]) if len(actual_pages) == 1 and actual_pages[0].isdigit() else None
+                    if (operation == "lists" and requested_page > 1
+                            and actual_page is not None and actual_page < requested_page):
+                        raise EndOfGalleryError(
+                            f"{gallery} 갤러리의 마지막 페이지에 도달했습니다."
+                        )
+                    raise DCInsideError(f"{gallery} 갤러리에서 요청한 페이지 또는 글번호를 확인할 수 없습니다.")
+                redirected = True
+                route = resolved
+                continue
+            if not response.text.strip():
+                if empty_retry or self.read_gate is not None:
+                    detail = f"{params['page']:,}페이지 목록" if operation == "lists" else f"글 {params['no']}"
+                    raise EmptyPageError(f"{gallery} · {detail}", response.status_code, retried=empty_retry)
+                empty_retry = True
+                route = resolved
+                headers = {"headers": FRESH_PAGE_HEADERS}
+                continue
+            self._routes[gallery] = resolved
+            return response
 
     def entries(self, gallery: str, start_page: int = 1, end_page: int = 1) -> list[Entry]:
         validate_gallery(gallery)
@@ -112,97 +205,253 @@ class Client:
             self.report(f"목록 {done}/{total_pages}p · {done / elapsed:.2f} p/s · {elapsed:.1f}초")
         return entries
 
-    def review_entries(self, gallery: str, limit: int = 100) -> list[Entry]:
-        """Read the newest bounded window, excluding pinned notice rows."""
+    def review_entries(
+        self,
+        gallery: str,
+        limit: int = 100,
+        *,
+        start_page: int = 1,
+        initial_count: int = 0,
+        on_page=None,
+        skip_page_errors: bool = False,
+        include_nickname_kind: bool = False,
+    ) -> list[Entry]:
+        """Read a bounded newest window and checkpoint each completed page."""
         validate_gallery(gallery)
         if limit < 1 or limit > MAX_REVIEW_POSTS:
             raise DCInsideError(f"수집 범위는 1~{MAX_REVIEW_POSTS:,}개 글이어야 합니다.")
+        if type(start_page) is not int or start_page < 1:
+            raise DCInsideError("이어갈 페이지 번호가 올바르지 않습니다.")
+        if type(initial_count) is not int or not 0 <= initial_count <= limit:
+            raise DCInsideError("이어갈 수집 글 수가 올바르지 않습니다.")
+        if initial_count == limit:
+            return []
         entries: list[Entry] = []
         seen: set[int] = set()
+        collected_total = initial_count
         started = time.perf_counter()
         max_pages = min(50_000, max(500, (limit + 19) // 20))
-        for page in range(1, max_pages + 1):
+        stalled_pages = 0
+        skipped_pages = 0
+        title_fallback_count = 0
+        self.scan_stats = {"pages": 0, "elapsed": 0.0, "pages_per_second": 0.0,
+                           "title_fallbacks": 0, "skipped_pages": 0, "stop_reason": None}
+        for page in range(start_page, max_pages + 1):
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise DCInsideError("조회를 취소했습니다.")
             self.report(f"최근 글 목록 {page}페이지 조회 중…")
-            response = self._page(gallery, "lists", page=page)
-            page_entries = parse_entries(response.text, gallery, page)
+            try:
+                response = self._page(gallery, "lists", page=page)
+            except EndOfGalleryError:
+                elapsed = max(time.perf_counter() - started, 0.000001)
+                self.scan_stats = {
+                    "pages": page - start_page,
+                    "elapsed": elapsed,
+                    "pages_per_second": (page - start_page) / elapsed,
+                    "title_fallbacks": title_fallback_count,
+                    "skipped_pages": skipped_pages,
+                    "stop_reason": "end_of_gallery",
+                }
+                self.report(
+                    f"갤러리 글 목록 끝에 도달했습니다 · 체크포인트 {collected_total:,}/{limit:,}개 · 저장 후 종료"
+                )
+                break
+            title_fallbacks: list[int] = []
+            try:
+                page_entries = parse_entries(
+                    response.text,
+                    gallery,
+                    page,
+                    tolerate_missing_titles=True,
+                    title_fallbacks=title_fallbacks,
+                    include_nickname_kind=include_nickname_kind,
+                )
+            except DCInsideError:
+                if not skip_page_errors:
+                    raise
+                skipped_pages += 1
+                if on_page is not None:
+                    on_page(page, [], True, 0)
+                self.report(f"{page:,}페이지 파싱 오류를 건너뛰고 다음 페이지로 이동")
+                continue
             if not page_entries:
                 break
-            for entry in page_entries:
-                if entry.is_notice or entry.post_id in seen:
+            page_posts = [entry for entry in page_entries if not entry.is_notice]
+            if not page_posts:
+                break
+            added_this_page = 0
+            page_added: list[Entry] = []
+            for entry in page_posts:
+                if entry.post_id in seen:
                     continue
                 entries.append(entry)
+                page_added.append(entry)
                 seen.add(entry.post_id)
-                if len(entries) == limit:
+                added_this_page += 1
+                if collected_total + len(page_added) >= limit:
+                    break
+            title_fallback_count += len(title_fallbacks)
+            if on_page is not None:
+                previous_total = collected_total
+                checkpoint_count = on_page(page, page_added, False, len(title_fallbacks))
+                collected_total = checkpoint_count if type(checkpoint_count) is int else collected_total + added_this_page
+                page_progress = max(0, collected_total - previous_total)
+            else:
+                collected_total += added_this_page
+                page_progress = added_this_page
+            if page_progress:
+                stalled_pages = 0
+            else:
+                stalled_pages += 1
+                if stalled_pages >= 2:
+                    elapsed = max(time.perf_counter() - started, 0.000001)
+                    pages_done = page - start_page + 1
+                    self.scan_stats = {
+                        "pages": pages_done,
+                        "elapsed": elapsed,
+                        "pages_per_second": pages_done / elapsed,
+                        "title_fallbacks": title_fallback_count,
+                        "skipped_pages": skipped_pages,
+                        "stop_reason": "no_new_posts",
+                    }
+                    self.report(
+                        f"연속 {stalled_pages}페이지에서 새 글을 확인하지 못해 탐색을 멈춥니다 · "
+                        f"체크포인트 {collected_total:,}/{limit:,}개 · {page:,}페이지"
+                    )
                     break
             elapsed = max(time.perf_counter() - started, 0.000001)
-            self.scan_stats = {"pages": page, "elapsed": elapsed, "pages_per_second": page / elapsed}
-            self.report(f"최근 글 {len(entries)}/{limit}개 · {page}페이지 · {page / elapsed:.2f} p/s · {elapsed:.1f}초")
-            if len(entries) == limit:
+            pages_done = page - start_page + 1
+            self.scan_stats = {
+                "pages": pages_done,
+                "elapsed": elapsed,
+                "pages_per_second": pages_done / elapsed,
+                "title_fallbacks": title_fallback_count,
+                "skipped_pages": skipped_pages,
+                "stop_reason": None,
+            }
+            remaining = max(0, limit - collected_total)
+            posts_per_second = len(entries) / elapsed
+            eta = format_eta(remaining / posts_per_second) if posts_per_second else "계산 중"
+            self.report(
+                f"수집 {collected_total:,}/{limit:,}개 · 남은 글 {remaining:,}개 · 예상 {eta} · "
+                f"{page:,}페이지 · {pages_done / elapsed:.2f} p/s"
+            )
+            if collected_total >= limit:
                 break
         else:
             raise DCInsideError(
                 f"최근 글 수집이 {max_pages:,}페이지 한도에 도달했습니다. "
-                "요청 수를 채우지 못해 기존 로컬 DB는 갱신하지 않았습니다."
+                "요청 수를 채우지 못했습니다. 완료된 페이지는 로컬 체크포인트에 보관했습니다."
             )
         return entries[:limit]
 
-    def review_entries_after(self, gallery: str, after_post_id: int) -> list[Entry]:
+    def watch_first_page(self, gallery):
+        validate_gallery(gallery)
+        page = self._page(gallery, "lists", page=1)
+        rows = parse_entries(page.text, gallery, 1, tolerate_missing_titles=True)
+        self.watch_page = tuple(rows)
+        return rows
+
+    def review_entries_after(
+        self,
+        gallery: str,
+        after_post_id: int,
+        *,
+        max_entries: int = 100_000,
+        max_pages: int = 5_000,
+        overlap_after_post_id: int | None = None,
+    ) -> list[Entry]:
         """Read non-notice posts newer than a saved post-number cursor."""
         validate_gallery(gallery)
         if type(after_post_id) is not int or after_post_id < 0:
             raise DCInsideError("감시 기준 글번호가 올바르지 않습니다.")
-        max_pages = 5_000
-        for attempt in range(3):
-            entries: list[Entry] = []
-            seen: set[int] = set()
-            first = parse_entries(self._page(gallery, "lists", page=1).text, gallery, 1)
-            first_ids = [entry.post_id for entry in first if not entry.is_notice]
-            observed_latest = max(first_ids, default=0)
-            if not first:
-                return entries
-            # Quiet polls only inspect the first list page. Older pages are read
-            # only when that page contains posts newer than the saved cursor.
-            if not any(post_id > after_post_id for post_id in first_ids):
-                return entries
-            completed = False
-            for page in range(1, max_pages + 1):
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise DCInsideError("조회를 취소했습니다.")
-                page_entries = first if page == 1 else parse_entries(
-                    self._page(gallery, "lists", page=page).text, gallery, page
-                )
-                if not page_entries:
-                    completed = True
-                    break
-                has_older_post = False
-                for entry in page_entries:
-                    if entry.is_notice:
-                        continue
-                    if entry.post_id <= after_post_id:
-                        has_older_post = True
-                    elif entry.post_id not in seen:
-                        entries.append(entry)
-                        seen.add(entry.post_id)
-                        if len(entries) > 100_000:
-                            raise DCInsideError("새 게시글이 100,000개를 넘어 안전한 감시 조회 한도를 초과했습니다.")
-                if has_older_post:
-                    completed = True
-                    break
-            if not completed:
-                raise DCInsideError(
-                    "새 게시글을 찾는 중 5,000페이지 한도에 도달했습니다. 기준 글번호는 갱신하지 않았습니다."
-                )
-            if page == 1:
-                return entries
-            # New posts can shift offset-based pages during a multi-page catch-up.
-            # Retry the whole scan if the first-page high-watermark moved meanwhile.
-            current = parse_entries(self._page(gallery, "lists", page=1).text, gallery, 1)
-            current_latest = max((entry.post_id for entry in current if not entry.is_notice), default=0)
-            if current_latest == observed_latest:
-                return entries
-        raise DCInsideError("새 글이 계속 올라와 감시 페이지를 안정적으로 읽지 못했습니다. 다음 주기에 다시 확인하세요.")
+        if overlap_after_post_id is not None and (
+            type(overlap_after_post_id) is not int or not 0 <= overlap_after_post_id <= after_post_id
+        ):
+            raise DCInsideError("감시 재확인 범위가 올바르지 않습니다.")
+        if type(max_entries) is not int or not 1 <= max_entries <= MAX_REVIEW_POSTS:
+            raise DCInsideError(f"증분 조회 상한은 1~{MAX_REVIEW_POSTS:,}개 글이어야 합니다.")
+        if type(max_pages) is not int or max_pages < 1:
+            raise DCInsideError("증분 조회 페이지 한도는 1 이상이어야 합니다.")
+        scan_started = time.perf_counter()
+        entries: list[Entry] = []
+        seen: set[int] = set()
+        first = self.watch_first_page(gallery)
+        # A post may appear on the first page after a higher number is already visible.
+        overlap = [] if overlap_after_post_id is None else [
+            entry for entry in first if not entry.is_notice and overlap_after_post_id < entry.post_id <= after_post_id
+        ]
+        first_ids = [entry.post_id for entry in first if not entry.is_notice]
+        observed_latest = max(first_ids, default=0)
+        estimated_total = max(0, observed_latest - after_post_id)
+        if not first:
+            return entries
+        # Quiet polls only inspect the first list page. Older pages are read
+        # only when that page contains posts newer than the saved cursor.
+        if not any(post_id > after_post_id for post_id in first_ids):
+            return overlap
+        completed = False
+        last_page_ids: tuple[int, ...] | None = None
+        repeated_page_count = 0
+        for page in range(1, max_pages + 1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise DCInsideError("조회를 취소했습니다.")
+            page_entries = first if page == 1 else parse_entries(
+                self._page(gallery, "lists", page=page).text, gallery, page, tolerate_missing_titles=True
+            )
+            if not page_entries:
+                completed = True
+                break
+            page_posts = [entry for entry in page_entries if not entry.is_notice]
+            if not page_posts:
+                completed = True
+                break
+            page_ids = tuple(entry.post_id for entry in page_posts)
+            if page_ids == last_page_ids:
+                repeated_page_count += 1
+                if repeated_page_count >= 2:
+                    raise DCInsideError(
+                        "새 글 조회에서 같은 목록 페이지가 반복되어 중단했습니다. "
+                        "기준 글번호와 기존 DB는 갱신하지 않았습니다."
+                    )
+            else:
+                repeated_page_count = 0
+            last_page_ids = page_ids
+            has_older_post = False
+            for entry in page_posts:
+                if entry.post_id <= after_post_id:
+                    has_older_post = True
+                elif entry.post_id not in seen:
+                    entries.append(entry)
+                    seen.add(entry.post_id)
+                    if len(entries) > max_entries:
+                        raise DCInsideError(
+                            f"새 게시글이 {max_entries:,}개를 넘어 증분 조회 한도를 초과했습니다. "
+                            "기준 글번호와 기존 DB는 갱신하지 않았습니다."
+                        )
+            if has_older_post:
+                completed = True
+            elapsed = max(time.perf_counter() - scan_started, 0.000001)
+            estimated_total = max(estimated_total, len(entries))
+            remaining = max(0, estimated_total - len(entries))
+            rate = len(entries) / elapsed
+            eta = format_eta(remaining / rate) if rate else "계산 중"
+            self.report(
+                f"새 글 {len(entries):,}/{estimated_total:,}개(추정) · 남은 글 약 {remaining:,}개 · "
+                f"예상 {eta} · {page:,}페이지"
+            )
+            if completed:
+                break
+        if not completed:
+            raise DCInsideError(
+                f"새 게시글을 찾는 중 {max_pages:,}페이지 한도에 도달했습니다. "
+                "기준 글번호는 갱신하지 않았습니다."
+            )
+        # List pages use offsets. New posts can change page 1 while a multi-page
+        # scan is running. Return the IDs read this cycle; the saved max cursor
+        # leaves any still-newer posts for the next poll instead of rescanning
+        # the entire range until the first page happens to stay unchanged.
+        return entries + overlap
 
     def search(self, gallery: str, *, title: str | None = None, user_id: str | None = None,
                title_content: str | None = None, nickname: str | None = None, comment: str | None = None,
@@ -277,10 +526,10 @@ class Client:
         if not isinstance(post_id, int) or post_id < 1:
             raise DCInsideError("글번호는 1 이상의 정수로 입력하세요.")
 
-    def post(self, gallery: str, post_id: int) -> dict:
+    def post(self, gallery: str, post_id: int, *, public_signals: bool = False) -> dict:
         self._post_id(post_id)
         response = self._page(gallery, "view", no=post_id)
-        result = parse_post(response.text, gallery, post_id)
+        result = parse_post(response.text, gallery, post_id, public_signals=public_signals)
         result["source_url"] = response.url
         return result
 
@@ -290,14 +539,37 @@ class Client:
         from .images import download_image
         return download_image(self.session, url, referer, self.timeout, self.cancel_event)
 
-    def comments(self, gallery: str, post_id: int) -> list[dict]:
+    def comments(self, gallery: str, post_id: int, *, identities=False, page_limit=None) -> list[dict]:
         self._post_id(post_id)
         response = self._page(gallery, "view", no=post_id)
         details = parse_post(response.text, gallery, post_id)
+        if not identities and page_limit is None:
+            return self.comments_on_page(gallery, post_id, response, details["comment_count"])
+        rows = self.comments_on_page(gallery, post_id, response, details["comment_count"], include_user_id=identities,
+                                     page_limit=page_limit, resolve_dccons=page_limit is None)
+        if not identities:
+            return rows
+        return self.with_thread_roots(rows)
+
+    @staticmethod
+    def with_thread_roots(rows):
+        by_id = {row["comment_id"]: row for row in rows if row["comment_id"]}
+        for row in rows:
+            root = by_id.get(row["parent_comment_id"]) if row["is_reply"] else None
+            row["user_id"] = row.get("user_id")
+            row["thread_root"] = ({"comment_id": root["comment_id"], "author": root["author"],
+                                   "user_id": root.get("user_id")} if root and root is not row else None)
+        return rows
+
+    def comments_on_page(self, gallery, post_id, response, count, *, resolve_dccons=True, strict=False,
+                         include_user_id=False, page_limit=None):
+        self.comments_truncated = False
         old = legacy_comments(response.text, gallery, post_id)
         if old is not None:
+            if strict and old:
+                raise DCInsideError("구형 댓글 페이지에서 디시콘 식별 정보를 확인할 수 없습니다.")
             return old
-        if details["comment_count"] == 0:
+        if count == 0:
             return []
         soup = soup_of(response.text)
         token = soup.select_one("#e_s_n_o")
@@ -319,14 +591,17 @@ class Client:
                 "POST", f"{BASE_URL}/board/comment/", data={**data, "comment_page": page},
                 headers={"Referer": response.url, "X-Requested-With": "XMLHttpRequest"},
             )
+            if self.read_gate is not None and not reply.content.strip():
+                raise EmptyPageError(f"{gallery} · 글 {post_id} 댓글 {page}페이지", reply.status_code, retried=False)
             try:
                 payload = reply.json()
             except ValueError as exc:
                 raise DCInsideError("서버의 댓글 응답이 JSON 형식이 아닙니다. 접근 제한을 확인하세요.") from exc
             if not isinstance(payload, dict):
                 raise DCInsideError("댓글 응답이 객체 형식이 아닙니다.")
-            parsed = parse_comment_payload(payload, gallery, post_id,
-                                           resolve_dccon=lambda code: self.resolve_dccon(code, response.url))
+            resolve = (lambda code: self.resolve_dccon(code, response.url)) if resolve_dccons else None
+            parsed = parse_comment_payload(payload, gallery, post_id, resolve_dccon=resolve,
+                                           include_user_id=strict or include_user_id)
             raw = [item for item in payload.get("comments") or [] if not is_comment_ad(item)]
             total = number(payload.get("total_cnt"))
             if total is None:
@@ -334,6 +609,9 @@ class Client:
             if not raw:
                 if page == 1 and total > 0:
                     raise DCInsideError("댓글이 있다고 표시되지만 본문을 가져오지 못했습니다.")
+                if strict and len(output) < total:
+                    raise DCInsideError("서버가 표시한 댓글 개수보다 적게 조회됐습니다.")
+                self.comments_truncated = len(output) < total
                 return output
             signature = tuple((str(item.get("no", item.get("c_no", ""))), item["name"], item["memo"]) for item in raw)
             if signature in seen_pages:
@@ -347,6 +625,11 @@ class Client:
                     seen_ids.add(str(identifier))
                 output.append(comment)
             if len(output) >= total or not payload.get("pagination"):
+                if strict and len(output) < total:
+                    raise DCInsideError("서버가 표시한 댓글 개수보다 적게 조회됐습니다.")
+                self.comments_truncated = len(output) < total
+                return output
+            if page_limit is not None and page >= page_limit:
+                self.comments_truncated = True
                 return output
             page += 1
-

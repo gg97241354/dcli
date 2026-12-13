@@ -1,18 +1,27 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import requests
 
+from dcinside_cli.call_report import CallSettings, collect_report
+from dcinside_cli.call_reasons import CallReasonClassifier, GALLERY_ACTIVITY, OTHER_GALLERY, PROJECT_NIKE
 from dcinside_cli.cli import main, safe_text
 from dcinside_cli.client import Client
-from dcinside_cli.errors import DCInsideError
+from dcinside_cli.errors import DCInsideError, EmptyPageError
 from dcinside_cli.parsing import Entry, parse_entries, parse_post
+from dcinside_cli.public_blocks import (
+    BlockAssessment, BlockPeriod, KOREA, PublicBlock, _parse_page, _public_block_period, possible_blocks, ranked_blocks,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -21,10 +30,232 @@ def fixture(name):
     return (FIXTURES / name).read_text(encoding="utf-8")
 
 
+class CallReportTests(unittest.TestCase):
+    def test_call_block_submits_selected_latest_post_and_excludes_active_blocks(self):
+        def collect(*_args, batch_candidates, **_kwargs):
+            batch_candidates.update(demo=202, other=203)
+            return "", 2, 100, None
+
+        with patch("dcinside_cli.call_report.load_settings", return_value=CallSettings()), patch(
+            "dcinside_cli.call_report.collect_report", side_effect=collect,
+        ), patch("builtins.input", side_effect=["100", "demo demo"]), patch(
+            "dcinside_cli.cli.block_accounts", return_value=0,
+        ) as submit, redirect_stdout(StringIO()):
+            self.assertEqual(main(["call", "--block", "--duration", "7d", "--reason", "도배"]), 0)
+        submit.assert_called_once_with("lobotomycorporation", ("demo",), "7d", "도배",
+                                       exclude_blocked=True, post_ids={"demo": 202})
+
+    def test_one_block_per_exact_id_using_latest_post_in_each_gallery(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "review.sqlite3"
+            db = sqlite3.connect(path)
+            try:
+                db.execute("CREATE TABLE records (gallery TEXT, post_id INTEGER, user_id TEXT)")
+                db.executemany("INSERT INTO records VALUES (?, ?, ?)", [
+                    ("projectnike", 50, "demo"), ("projectnike", 61, "demo"), ("projectnike", 90, "other"),
+                    ("different", 99, "demo"),
+                ])
+                db.commit()
+            finally:
+                db.close()
+            with patch("dcinside_cli.call_report.Client") as client:
+                current = client.return_value.__enter__.return_value
+                current._routes = {}
+                current.review_entries.return_value = [
+                    Entry(1, 200, "old", "demo"), Entry(1, 202, "latest", "demo"),
+                    Entry(1, 204, "anonymous", None), Entry(1, 205, "not a match", "Other"),
+                    Entry(1, 203, "second author", "other"),
+                ]
+                with patch("dcinside_cli.call_report.ranked_blocks", return_value={
+                    "other": BlockAssessment(3, "승니갤 이용-오인사격시 호출벨", PROJECT_NIKE, BlockPeriod("31일", False)),
+                }):
+                    text, matches, scanned, flagged = collect_report(CallSettings(), 1000, db_path=path, progress=lambda _: None)
+                current.review_entries.assert_called_once_with("lobotomycorporation", limit=1000, include_nickname_kind=True)
+            self.assertEqual((matches, scanned, flagged), (2, 5, 1))
+            self.assertEqual(text.splitlines(), [
+                "demo",
+                "https://gall.dcinside.com/mgallery/board/view/?id=lobotomycorporation&no=202",
+                "https://gall.dcinside.com/board/view/?id=projectnike&no=61",
+                "",
+                "other",
+                "https://gall.dcinside.com/mgallery/board/view/?id=lobotomycorporation&no=203",
+                "https://gall.dcinside.com/board/view/?id=projectnike&no=90",
+                '(이전 차단 가능성: "승니갤 이용-오인사격시 호출벨" · 보통 신뢰도 · 승니갤 이용 사유 · 31일 차단)',
+            ])
+
+    def test_count_prompt_and_selected_text_file(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            destination = path / "출력.txt"
+            config = path / "call-config.json"
+            content = "demo\nhttps://example.invalid/one\nhttps://example.invalid/two\n"
+            with patch("dcinside_cli.call_report.config_path", return_value=config), patch(
+                "builtins.input", return_value="1500",
+            ), patch("dcinside_cli.call_report.collect_report", return_value=(content, 1, 1500, 0)) as collect, patch(
+                "dcinside_cli.save_dialog.ask_text_destination", return_value=destination,
+            ), redirect_stdout(StringIO()):
+                self.assertEqual(main(["호출"]), 0)
+            self.assertEqual(collect.call_args.args[1], 1500)
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["default_count"], 1000)
+            self.assertEqual(destination.read_text(encoding="utf-8"), content)
+
+    def test_silent_fails_before_input_or_config_creation(self):
+        with patch("builtins.input", side_effect=AssertionError), patch(
+            "dcinside_cli.call_report.load_settings", side_effect=AssertionError,
+        ), redirect_stderr(StringIO()):
+            self.assertEqual(main(["call", "--silent"]), 1)
+
+    def test_masked_history_rejects_expired_and_ip_rows(self):
+        html = """<table class="minor_block_list">
+        <thead><tr><th>닉네임(식별 코드/IP)</th><th>기간</th><th>처리일</th></tr></thead>
+        <tbody><tr><td>닉** (ab**) + IP</td><td>31일</td><td>2026.12.04</td></tr>
+        <tr><td>ㅇ** (12.12**)</td><td>31일</td><td>2026.12.04</td></tr>
+        <tr><td>초** (xz**)</td><td>1시간</td><td>2026.12.01</td></tr></tbody></table>
+        <div class="bottom_paging_box"><em>1</em>
+        <a href="javascript:get_manage_report('block','',123)">끝</a></div>"""
+        now = datetime(2026, 12, 5, tzinfo=KOREA)
+        self.assertEqual(_parse_page(html, 1, now), ([PublicBlock("ab", "닉**", "", BlockPeriod("31일", False))], 123))
+        separate = html.replace(
+            '<tr><td>ㅇ** (12.12**)</td><td>31일</td><td>2026.12.04</td></tr>',
+            '<tr><td>다** (cd**)</td><td>31일</td><td>2026.12.04</td></tr>',
+        )
+        self.assertEqual(_parse_page(separate, 1, now), ([PublicBlock("ab", "닉**", "", BlockPeriod("31일", False)),
+                                                        PublicBlock("cd", "다**", "", BlockPeriod("31일", False))], 123))
+        with_reason = html.replace("<th>기간", "<th>사유</th><th>기간")
+        with_reason = with_reason.replace("<td>31일", "<td>도배</td><td>31일").replace("<td>1시간", "<td>광고</td><td>1시간")
+        self.assertEqual(_parse_page(with_reason, 1, now), ([PublicBlock("ab", "닉**", "도배", BlockPeriod("31일", False))], 123))
+
+    def test_block_check_forwards_nickname_and_requires_it_in_silent_mode(self):
+        with patch("dcinside_cli.public_blocks.possible_blocks", return_value={"sample"}) as check, redirect_stdout(
+            StringIO(),
+        ), redirect_stderr(StringIO()):
+            self.assertEqual(main(["block-check", "sample", "--nickname", "예시", "--silent"]), 0)
+            self.assertEqual(main(["block-check", "sample", "--silent"]), 1)
+            check.assert_called_once()
+            self.assertEqual(check.call_args.kwargs, {"nickname": "예시"})
+
+    def test_shared_prefix_flags_every_matching_candidate(self):
+        candidates = {"ab123", "AB999", "xy123", "xy456", "zz123"}
+        with patch("dcinside_cli.public_blocks.Client") as client, patch(
+            "dcinside_cli.public_blocks._parse_page", side_effect=[
+                ([PublicBlock("xy", "닉**", "도배")], 2),
+                ([PublicBlock("ab", "닉**", "광고")], 2),
+            ],
+        ):
+            active = client.return_value.__enter__.return_value
+            active._page.return_value.text = '<button class="btn_mngadmin_report" onclick="get_manage_report()"></button>'
+            flagged = possible_blocks("target", "/mgallery", candidates, lambda _: None)
+        self.assertEqual(flagged, {"ab123", "AB999", "xy123", "xy456"})
+        self.assertEqual([c.kwargs["data"]["p"] for c in active._request.call_args_list], [1, 2])
+
+    def test_block_check_requires_same_row_for_code_and_nickname(self):
+        rows = [PublicBlock("ab", "첫**", "도배"), PublicBlock("xy", "두**", "광고")]
+        with patch("dcinside_cli.public_blocks._block_history", return_value=iter([rows])):
+            self.assertEqual(possible_blocks("target", "", ["ab1"], lambda _: None, nickname="두번째"), set())
+
+    def test_report_ranks_account_metadata_and_uses_best_matching_record(self):
+        candidates = [
+            Entry(1, 1, "fixed", "ab123", author="예시닉", fixed_nickname=True),
+            Entry(1, 2, "semi", "cd123", author="예시닉", fixed_nickname=False),
+            Entry(1, 3, "common", "ef123", author="ㅇ ㅇ", fixed_nickname=True),
+            Entry(1, 4, "common semi", "gh123", author="ㅇㅇ", fixed_nickname=False),
+            Entry(1, 5, "missing", "ij123"),
+            Entry(1, 6, "mismatch", "kl123", author="다른이름"),
+            Entry(1, 7, "longer prefix mismatch", "mn123", author="예시닉"),
+        ]
+        records = [
+            PublicBlock("ab", "예**", "약한 근거"), PublicBlock("ab1", "예시**", "더 강한 근거"),
+            PublicBlock("cd", "예시**", "도배"), PublicBlock("ef", "ㅇ**", "광고"),
+            PublicBlock("gh", "ㅇㅇ**", "광고"), PublicBlock("ij", "예시**", "연결되지 않는 사유"),
+            PublicBlock("kl", "예시**", "닉네임 불일치"), PublicBlock("mn2", "예시**", "코드 불일치"),
+        ]
+        with patch("dcinside_cli.public_blocks._block_history", return_value=iter([records[:1], records[1:]])):
+            matches = ranked_blocks("target", "", candidates, lambda _: None)
+        self.assertEqual(matches, {
+            "ab123": BlockAssessment(3, "더 강한 근거"), "cd123": BlockAssessment(2, "도배"),
+            "ef123": BlockAssessment(1, "광고"), "gh123": BlockAssessment(1, "광고"), "ij123": BlockAssessment(1),
+        })
+
+    def test_gallery_reason_supports_a_unique_nickname_match_but_not_a_collision(self):
+        candidate = Entry(1, 1, "common semi", "ab123", author="ㅇㅇ", fixed_nickname=False)
+        collision = Entry(1, 2, "common semi", "ab999", author="ㅇㅇ", fixed_nickname=False)
+        records = [PublicBlock("ab", "ㅇ**", "ㅅㄴㄱ")]
+        classify = CallReasonClassifier(requests.Session(), lambda _: None)
+        for others, level, gallery in (([], 3, "projectnike"), ([collision], 1, "projectnike"), ([], 1, "another")):
+            with self.subTest(others=others, gallery=gallery), patch(
+                "dcinside_cli.public_blocks._block_history", return_value=iter([records]),
+            ):
+                matches = ranked_blocks("target", "", [candidate, *others], lambda _: None,
+                                        classify_reason=classify, source_gallery=gallery)
+                self.assertEqual(matches[candidate.user_id], BlockAssessment(level, "ㅅㄴㄱ", PROJECT_NIKE))
+
+    def test_call_reason_uses_rules_and_sends_only_sanitized_reason_to_local_model(self):
+        classifier = CallReasonClassifier(requests.Session(), lambda _: None)
+        for reason in ("승리의 니케 갤러리", "승니갤", "ㅅㄴㄱ"):
+            self.assertEqual(classifier(reason), PROJECT_NIKE)
+        self.assertEqual(classifier("분탕 갤러리 이용"), GALLERY_ACTIVITY)
+        with patch.object(classifier.model, "classify", return_value="uncertain") as model:
+            self.assertIsNone(classifier("code999 승니갤 이용인지 검토 1.2.3.4"))
+            self.assertIsNone(classifier("other123 승니갤 이용인지 검토 10.11.1.5"))
+            self.assertEqual(model.call_args.kwargs, {"text": "승니갤 이용인지 검토"})
+            model.assert_called_once()
+
+    def test_reason_negation_and_plain_mentions_cannot_change_confidence(self):
+        classifier = CallReasonClassifier(requests.Session(), lambda _: None)
+        with patch.object(classifier.model, "classify", return_value=OTHER_GALLERY) as model:
+            self.assertIsNone(classifier("도배로 차단. 이터널리턴 갤러리는 관계 없음"))
+            model.assert_not_called()
+            self.assertIsNone(classifier("이유에 이터널리턴 갤러리 언급"))
+            self.assertEqual(classifier("이터널리턴 갤러리에서 활동한 이력 때문에 차단"), OTHER_GALLERY)
+
+    def test_call_reason_falls_back_to_rules_after_local_model_failure(self):
+        progress = []
+        classifier = CallReasonClassifier(requests.Session(), progress.append)
+        with patch.object(classifier.model, "classify", side_effect=DCInsideError("offline")) as model:
+            self.assertIsNone(classifier("연관 갤러리 활동으로 처리"))
+            self.assertIsNone(classifier("다른 사유로 처리"))
+            self.assertEqual(classifier("ㅅㄴㄱ"), PROJECT_NIKE)
+            model.assert_called_once()
+        self.assertEqual(len(progress), 1)
+
+    def test_public_block_duration_creates_an_expiry_window_and_lowers_rank(self):
+        candidate = Entry(1, 1, "fixed", "ab123", author="예시", fixed_nickname=True)
+        for day, hour, period, level in ((5, 0, BlockPeriod("1시간", False), 3),
+                                         (5, 1, BlockPeriod("1시간", True), 1), (6, 1, None, None)):
+            with self.subTest(day=day, hour=hour):
+                now = datetime(2026, 12, day, hour, tzinfo=KOREA)
+                self.assertEqual(_public_block_period("2026.12.05.", "1시간", now), period)
+                if period:
+                    with patch("dcinside_cli.public_blocks._block_history", return_value=iter([[PublicBlock("ab", "예시**", "도배", period)]])):
+                        ranked = ranked_blocks("target", "", [candidate], lambda _: None)
+                    self.assertEqual(ranked["ab123"], BlockAssessment(level, "도배", period=period))
+
+    def test_strong_reason_period_and_identity_affect_confidence_independently(self):
+        candidate = Entry(1, 1, "fixed", "abc123", author="예시키", fixed_nickname=True)
+        collision = Entry(1, 2, "other", "abc456", author="예시코", fixed_nickname=True)
+        cases = (
+            (PROJECT_NIKE, BlockPeriod("31일", False), [], 5),
+            (PROJECT_NIKE, BlockPeriod("7일", False), [], 4),
+            (PROJECT_NIKE, BlockPeriod("31일", True), [], 3),
+            (PROJECT_NIKE, BlockPeriod("31일", False), [collision], 2),
+            (OTHER_GALLERY, BlockPeriod("31일", False), [], 1),
+            (GALLERY_ACTIVITY, BlockPeriod("31일", False), [], 4),
+        )
+        for category, period, others, level in cases:
+            record = PublicBlock("abc", "예시**", "테스트 사유", period)
+            with self.subTest(category=category, period=period, others=others), patch(
+                "dcinside_cli.public_blocks._block_history", return_value=iter([[record]]),
+            ):
+                ranked = ranked_blocks("target", "", [candidate, *others], lambda _: None,
+                                       classify_reason=lambda _: category, source_gallery="projectnike")
+            self.assertEqual(ranked["abc123"], BlockAssessment(level, "테스트 사유", category, period))
+
+
 class Response:
     def __init__(self, text="", *, payload=None, url=None, status=200):
         self.text, self.payload, self.url, self.status_code = text, payload, url, status
         self.encoding = None
+        self.headers = {}
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -55,6 +286,17 @@ class Session:
 
 
 class ParsingTests(unittest.TestCase):
+    def test_list_reads_fixed_and_semi_nickname_badges_without_changing_json(self):
+        original = fixture("list.html")
+        for name, fixed in (("fix_nik.gif", True), ("nik.gif", False), ("unknown.png", None)):
+            with self.subTest(name=name):
+                html = original.replace('data-nick="표시 이름"></td>',
+                                        f'data-nick="표시 이름"><span class="writer_nikcon"><img src="/{name}"></span></td>')
+                rows = parse_entries(html, "programming", 1, include_nickname_kind=True)
+                row = next(entry for entry in rows if entry.user_id == "abc123")
+                self.assertIs(row.fixed_nickname, fixed)
+                self.assertNotIn("fixed_nickname", row.to_dict())
+
     def test_list_extracts_public_ids_and_ignores_ads(self):
         rows = parse_entries(fixture("list.html"), "programming", 1)
         self.assertEqual([r.post_id for r in rows], [900, 103, 102, 101])
@@ -141,6 +383,30 @@ class ClientTests(unittest.TestCase):
         self.assertIn("/mgallery/board/lists/", session.calls[1][1])
         self.assertEqual(session.calls[1][2]["params"]["page"], 2)
 
+    def test_empty_list_retries_the_same_page_before_parsing(self):
+        session = Session(Response(" \n"), Response(fixture("list2.html")))
+        entries = Client(session).entries("programming", 2, 2)
+        self.assertEqual(entries[0].page, 2)
+        self.assertEqual([call[2]["params"]["page"] for call in session.calls], [2, 2])
+        self.assertEqual(session.calls[1][2]["headers"]["Cache-Control"], "no-cache")
+
+    def test_persistent_empty_list_preserves_review_checkpoint(self):
+        session = Session(Response(fixture("list.html")), Response(""), Response(""))
+        saved = []
+        with self.assertRaisesRegex(EmptyPageError, "2페이지 목록.*HTTP 200"):
+            Client(session).review_entries("programming", on_page=lambda page, *_: saved.append(page),
+                                          skip_page_errors=True)
+        self.assertEqual(saved, [1])
+        self.assertEqual(len(session.calls), 3)
+
+    def test_challenge_is_not_retried(self):
+        response = Response("")
+        response.headers["cf-mitigated"] = "challenge"
+        session = Session(response)
+        with self.assertRaisesRegex(DCInsideError, "추가 인증"):
+            Client(session).entries("programming")
+        self.assertEqual(len(session.calls), 1)
+
     def test_network_errors_and_http_failure(self):
         for error in (requests.Timeout(), requests.ConnectionError(), Response(status=403)):
             with self.subTest(error=error), self.assertRaises(DCInsideError):
@@ -179,6 +445,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(Client(session).comments("programming", 103), [])
         self.assertEqual(len(session.calls), 1)
 
+
     def test_old_mobile_comments_are_parsed_locally(self):
         html = fixture("post.html").replace('</html>', '<span class="point-red">2</span><li class="comment"><a class="nick">A</a><p class="txt">하나</p></li><li class="comment"><a class="nick">B</a><p class="txt">둘</p></li></html>')
         comments = Client(Session(Response(html))).comments("programming", 103)
@@ -196,6 +463,46 @@ class ClientTests(unittest.TestCase):
         for replies in cases:
             with self.subTest(replies=replies), self.assertRaises(DCInsideError):
                 Client(Session(Response(fixture("post.html")), *replies)).comments("programming", 103)
+
+
+class WatchScanTests(unittest.TestCase):
+    def test_overlap_returns_late_first_page_posts_without_fetching_another_page(self):
+        client = Client(Session())
+        first = [Entry(1, 120, "seen", None), Entry(1, 119, "late", None),
+                 Entry(1, 118, "pinned", None, is_notice=True), Entry(1, 110, "baseline", None)]
+        with patch.object(client, "_page", return_value=SimpleNamespace(text="list")) as request, patch(
+            "dcinside_cli.client.parse_entries", return_value=first,
+        ):
+            entries = client.review_entries_after("target", 120, overlap_after_post_id=110)
+        self.assertEqual([entry.post_id for entry in entries], [120, 119])
+        request.assert_called_once_with("target", "lists", page=1)
+
+    def test_new_posts_during_catchup_are_left_for_next_poll(self):
+        client = Client(Session())
+        requested_pages = []
+        page_one_reads = 0
+
+        def get_page(_gallery, _operation, **params):
+            requested_pages.append(params["page"])
+            return SimpleNamespace(text=str(params["page"]))
+
+        def parse_page(_html, _gallery, page, *, tolerate_missing_titles=False):
+            self.assertTrue(tolerate_missing_titles)
+            nonlocal page_one_reads
+            if page == 1:
+                page_one_reads += 1
+                return [Entry(1, 110 + page_one_reads, "new", None)]
+            return [Entry(page, 108, "catch up", None), Entry(page, 100, "cursor", None)]
+
+        with patch.object(client, "_page", side_effect=get_page), patch(
+            "dcinside_cli.client.parse_entries", side_effect=parse_page
+        ):
+            first_poll = client.review_entries_after("target", 100)
+            second_poll = client.review_entries_after("target", 111)
+
+        self.assertEqual([entry.post_id for entry in first_poll], [111, 108])
+        self.assertEqual([entry.post_id for entry in second_poll], [112])
+        self.assertEqual(requested_pages, [1, 2, 1, 2])
 
 
 class CLITests(unittest.TestCase):
@@ -295,4 +602,3 @@ class CLITests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
