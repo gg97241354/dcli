@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
+import unicodedata
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from bs4 import BeautifulSoup, NavigableString
@@ -23,10 +24,14 @@ class Entry:
     subject: str | None = None
     author: str | None = None
     is_notice: bool = False
+    row_kind: str | None = None
+    fixed_nickname: bool | None = None
+    has_media: bool = field(default=False, compare=False, repr=False)
+    source_url: str | None = field(default=None, compare=False, repr=False)
+    comment_count: int | None = field(default=None, compare=False, repr=False)
 
     def to_dict(self) -> dict:
-        # Keep the established list/search JSON shape. Notice state is an
-        # internal collection detail used by the local review index only.
+        # Keep internal review metadata out of list/search JSON.
         return {
             "page": self.page,
             "post_id": self.post_id,
@@ -42,7 +47,7 @@ def soup_of(html: str) -> BeautifulSoup:
 
 
 def public_user_id(writer) -> str | None:
-    if writer is None:
+    if writer is None or writer.get("data-ip", "").strip():
         return None
     # This attribute is explicitly published by DCInside for the author.
     value = writer.get("data-uid", "").strip()
@@ -77,11 +82,58 @@ def public_author(writer) -> str | None:
     return nickname.strip() or None
 
 
+def fixed_nickname(writer) -> bool | None:
+    if writer is None:
+        return None
+    badge = writer.select_one(".writer_nikcon img[src], img[src*='nik'], img[src*='bestcon']")
+    if badge is None:
+        return None
+    name = urlparse(badge["src"]).path.rsplit("/", 1)[-1].lower()
+    if name == "bestcon_fix.png":
+        return True
+    stem, _, extension = name.rpartition(".")
+    if extension in {"gif", "png"} and stem.removeprefix("fix_") in {"nik", "newnik", "managernik", "sub_managernik"}:
+        return stem.startswith("fix_")
+    return None
+
+
 def author_label(author, user_id):
     return f"{author or '-'}({user_id})" if user_id else author or "-"
 
 
-def parse_entries(html: str, gallery: str, page: int) -> list[Entry]:
+def normalise_list_title(link) -> str:
+    """Collapse Unicode whitespace and invisible separators in list titles."""
+    raw = link.get_text(" ", strip=False)
+    raw = unicodedata.normalize("NFKC", raw)
+    normalized = []
+    for char in raw:
+        category = unicodedata.category(char)
+        if char.isspace() or category in {"Zs", "Zl", "Zp"} or char in {"\u200b", "\u2060", "\ufeff"}:
+            normalized.append(" ")
+        else:
+            normalized.append(char)
+    title = " ".join("".join(normalized).split())
+    if title:
+        return title
+    for candidate in (link.get("title"), link.get("aria-label")):
+        if candidate:
+            value = unicodedata.normalize("NFKC", str(candidate))
+            value = " ".join(value.replace("\u200b", " ").replace("\u2060", " ").replace("\ufeff", " ").split())
+            if value:
+                return value
+    image_alt = " ".join(image.get("alt", "") for image in link.select("img") if image.get("alt"))
+    return " ".join(unicodedata.normalize("NFKC", image_alt).split())
+
+
+def parse_entries(
+    html: str,
+    gallery: str,
+    page: int,
+    *,
+    tolerate_missing_titles: bool = False,
+    title_fallbacks: list[int] | None = None,
+    include_nickname_kind: bool = False,
+) -> list[Entry]:
     soup = soup_of(html)
     table = soup.select_one("table.gall_list")
     if table is None:
@@ -109,9 +161,13 @@ def parse_entries(html: str, gallery: str, page: int) -> list[Entry]:
                 continue
             post_id = int(post_id)
             if post_id not in seen:
-                title = link.get_text(" ", strip=True)
+                title = normalise_list_title(link)
                 if not title:
-                    raise DCInsideError(f"{page}페이지 글 {post_id}의 제목 구조를 읽을 수 없습니다.")
+                    if not tolerate_missing_titles:
+                        raise DCInsideError(f"{page}페이지 글 {post_id}의 제목 구조를 읽을 수 없습니다.")
+                    title = "[제목 확인 불가]"
+                    if title_fallbacks is not None:
+                        title_fallbacks.append(post_id)
                 number_cell = row.select_one(".gall_num")
                 number_text = number_cell.get_text(" ", strip=True) if number_cell else ""
                 is_notice = (
@@ -119,11 +175,19 @@ def parse_entries(html: str, gallery: str, page: int) -> list[Entry]:
                     or row.select_one(".icon_notice") is not None
                     or bool(number_text and not number_text.replace(",", "").isdigit())
                 )
+                writer = row.select_one(".gall_writer")
+                user_id = public_user_id(writer)
+                badge = title_cell.select_one(".reply_numbox, .reply_num")
+                replies = (number(badge.get_text(strip=True)) if badge is not None else 0)
                 entries.append(Entry(
-                    page, post_id, title, public_user_id(row.select_one(".gall_writer")),
+                    page, post_id, title, user_id,
                     subject_text(row.select_one(".gall_subject")),
-                    public_author(row.select_one(".gall_writer")),
-                    is_notice,
+                    public_author(writer),
+                    is_notice, row.get("data-type"),
+                    fixed_nickname(writer) if include_nickname_kind and user_id else None,
+                    link.select_one(".icon_pic, .icon_recomimg, .icon_img_pic, .icon_movie, .icon_recomovie") is not None,
+                    url.geturl(),
+                    replies,
                 ))
                 seen.add(post_id)
             break
@@ -181,7 +245,7 @@ def body_blocks(node) -> list[dict]:
     return blocks
 
 
-def parse_post(html: str, gallery: str, post_id: int) -> dict:
+def parse_post(html: str, gallery: str, post_id: int, *, public_signals: bool = False) -> dict:
     soup = soup_of(html)
     title = soup.select_one(".gallview_head .title_subject, span.title_subject")
     content = soup.select_one(".write_div")
@@ -191,13 +255,16 @@ def parse_post(html: str, gallery: str, post_id: int) -> dict:
         raise DCInsideError(
             f"글 {post_id}의 본문을 읽을 수 없습니다. 삭제·비공개·접근 제한 또는 페이지 구조 변경을 확인하세요."
         )
-    writer = soup.select_one(".gallview_head .gall_writer, .gall_writer")
-    nick = soup.select_one(".gallview_head .nickname, span.nickname")
+    writer = soup.select_one(".gallview_head .gall_writer")
+    if writer is None:
+        writer = next((node for node in soup.select(".gall_writer")
+                       if node.find_parent("table") is None and node.find_parent("li") is None), None)
+    nick = soup.select_one(".gallview_head .nickname")
     author = writer.get("data-nick", "") if writer is not None else ""
     if not author and nick is not None:
         author = nick.get("title") or nick.get_text(strip=True)
     date = soup.select_one(".gallview_head .gall_date, .gall_date")
-    return {
+    result = {
         "post_id": post_id,
         "title": title.get_text(" ", strip=True),
         "subject": subject_text(title.parent.select_one(".title_headtext")),
@@ -212,6 +279,19 @@ def parse_post(html: str, gallery: str, post_id: int) -> dict:
         "content": body_text(content),
         "content_blocks": body_blocks(content),
     }
+    if public_signals:
+        result["is_guest"] = writer is not None and not result["user_id"] and bool(writer.get("data-ip", "").strip())
+        result["dcinside_ai_image"] = content.select_one("img.ai_img, .ai_img img") is not None
+        videos = {}
+        for video in content.select("video"):
+            playback = video.select_one('source[src][type="video/mp4"], source[src][type="video/webm"]')
+            source = video.get("src") or (playback["src"] if playback is not None else video.get("data-src"))
+            if not source and (fallback := video.select_one("source[src]")) is not None:
+                source = fallback["src"]
+            if source:
+                videos[urljoin(BASE_URL, source)] = None
+        result["video_urls"] = list(videos)
+    return result
 
 
 def legacy_comments(html: str, gallery: str, post_id: int) -> list[dict] | None:
@@ -241,6 +321,6 @@ def legacy_comments(html: str, gallery: str, post_id: int) -> list[dict] | None:
     return result
 
 
-def parse_comment_payload(payload: dict, gallery: str, post_id: int, *, resolve_dccon=None) -> list[dict]:
-    return parse_comments(payload, gallery, post_id, resolve_dccon=resolve_dccon)
-
+def parse_comment_payload(payload: dict, gallery: str, post_id: int, *, resolve_dccon=None,
+                          include_user_id=False) -> list[dict]:
+    return parse_comments(payload, gallery, post_id, resolve_dccon=resolve_dccon, include_user_id=include_user_id)

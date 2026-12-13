@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from io import BytesIO
+import time
 from urllib.parse import urljoin, urlparse
 import warnings
 
@@ -32,9 +33,16 @@ def validate_image_url(url):
 
 
 def download_image(session, url, referer, timeout=20, cancel_event=None):
+    return download_media(session, url, referer, size_limit=MAX_IMAGE_BYTES, label="이미지",
+                          timeout=timeout, cancel_event=cancel_event)
+
+
+def download_media(session, url, referer, *, size_limit, label, timeout, cancel_event=None, deadline=None):
     def check_cancelled():
         if cancel_event is not None and cancel_event.is_set():
-            raise DCInsideError("이미지 로드를 취소했습니다.")
+            raise DCInsideError(f"{label} 로드를 취소했습니다.")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DCInsideError(f"{label} 다운로드 시간 한도를 넘었습니다.")
 
     try:
         for _ in range(6):
@@ -45,23 +53,25 @@ def download_image(session, url, referer, timeout=20, cancel_event=None):
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("Location")
                     if not location:
-                        raise DCInsideError("이미지 이동 주소가 없습니다.")
+                        raise DCInsideError(f"{label} 이동 주소가 없습니다.")
                     url = urljoin(url, location)
                     continue
                 response.raise_for_status()
                 length = response.headers.get("Content-Length", "")
-                if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
-                    raise DCInsideError("이미지 용량이 16MB를 넘습니다.")
+                limit_mb = size_limit // (1024 * 1024)
+                if length.isdigit() and int(length) > size_limit:
+                    raise DCInsideError(f"{label} 용량이 {limit_mb}MB를 넘습니다.")
                 data = bytearray()
                 for chunk in response.iter_content(64 * 1024):
                     check_cancelled()
                     data.extend(chunk)
-                    if len(data) > MAX_IMAGE_BYTES:
-                        raise DCInsideError("이미지 용량이 16MB를 넘습니다.")
+                    if len(data) > size_limit:
+                        raise DCInsideError(f"{label} 용량이 {limit_mb}MB를 넘습니다.")
                 return bytes(data)
     except requests.RequestException as exc:
-        raise DCInsideError("이미지를 다운로드하지 못했습니다.") from exc
-    raise DCInsideError("이미지 주소 이동이 너무 많습니다.")
+        particle = "를" if label == "이미지" else "을"
+        raise DCInsideError(f"{label}{particle} 다운로드하지 못했습니다.") from exc
+    raise DCInsideError(f"{label} 주소 이동이 너무 많습니다.")
 
 
 def image_to_ascii(data: bytes, columns: int, max_rows=100) -> str:
@@ -114,4 +124,3 @@ class ImageCache:
         while self.size > self.budget:
             _, removed = self.items.popitem(last=False)
             self.size -= len(removed)
-

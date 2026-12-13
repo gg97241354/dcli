@@ -1,0 +1,15 @@
+[Unit]
+Description=DCLI private gallery monitor
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/dcli-admin
+Environment=PYTHONPATH=src PYTHONUTF8=1 TERM=xterm-256color LANG=C.UTF-8
+UMask=0077
+ExecStart=/usr/bin/screen -fn -U -D -m -S dcli-admin -t monitor %h/.local/share/dcli-admin/runtime/bin/python pi/monitor.py
+Restart=on-failure
+RestartSec=30
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

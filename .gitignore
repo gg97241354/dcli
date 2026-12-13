@@ -11,3 +11,18 @@ dist/
 *-shm
 review-settings.json
 
+# Credentials, local profiles and generated data
+.env
+.env.*
+*.dpapi
+*.key
+*.pem
+*.log
+*.sqlite3-*
+*.db-*
+ai-admin-profiles/
+ai-runtime/
+*.gguf
+*.exe
+*.dll
+*.zip
