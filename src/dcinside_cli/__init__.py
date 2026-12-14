@@ -1,3 +1,3 @@
 """DCInside command-line client."""
 
-__version__ = "0.6.89"
+__version__ = "0.6.95"

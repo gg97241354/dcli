@@ -145,6 +145,16 @@ def make_parser() -> argparse.ArgumentParser:
     account.add_argument("--user-id", type=identifier, metavar="식별코드")
     account.add_argument("--nickname", type=nonempty, metavar="닉네임")
     lookup.add_argument("--json", action="store_true", help="조회 결과를 JSON으로 출력")
+    unblock = moderation_actions.add_parser("unblock", help="식별 코드 한 건 차단 해제", allow_abbrev=False)
+    concept = moderation_actions.add_parser("concept", help="개념글 등록 또는 해제", allow_abbrev=False)
+    for sub in (unblock, concept):
+        sub.add_argument("gallery")
+        sub.add_argument("--check", action="store_true", help="관리 권한과 현재 상태만 조회")
+    unblock.add_argument("--user-id", type=identifier, required=True)
+    concept.add_argument("post_id", type=positive_int)
+    modes = concept.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--up", action="store_const", dest="mode", const="SET")
+    modes.add_argument("--down", action="store_const", dest="mode", const="REL")
     block = moderation_actions.add_parser("block", help="식별 코드 한 건 직접 차단", allow_abbrev=False)
     block.add_argument("gallery", metavar="갤러리")
     block.add_argument("user_id", type=identifier, metavar="식별코드")
@@ -882,6 +892,9 @@ def main(argv: list[str] | None = None) -> int:
                 ModerationLoginCache().forget()
                 print("로컬에 저장한 관리 계정 정보를 지웠습니다.")
                 return 0
+            if args.moderation_action in {"unblock", "concept"}:
+                from .moderation_changes import run
+                return run(args)
             if args.moderation_action == "block":
                 return block_account(
                     args.gallery, args.user_id, args.duration, args.reason,
