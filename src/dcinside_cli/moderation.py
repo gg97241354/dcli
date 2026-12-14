@@ -27,6 +27,8 @@ POST_DELETE = "https://gall.dcinside.com/ajax/minor_manager_board_ajax/delete_li
 BUMP_ROUTES = {"minor": ("mgallery", "M", "minor"), "mini": ("mini", "MI", "mini")}
 POST_DELETE_URLS = {POST_DELETE, "https://gall.dcinside.com/ajax/mini_manager_board_ajax/delete_list"}
 COMMENT_DELETE = "https://gall.dcinside.com/ajax/minor_manager_board_ajax/delete_comment"
+RELEASE = "https://gall.dcinside.com/ajax/managements_ajax/set_avoid"
+CONCEPT = "https://gall.dcinside.com/ajax/minor_manager_board_ajax/set_recommend"
 POST_FLAIR = "https://gall.dcinside.com/ajax/minor_manager_board_ajax/chg_headtext"
 BUMP_URLS = {
     f"https://gall.dcinside.com/ajax/{prefix}_manager_board_ajax/update_bump"
@@ -72,13 +74,15 @@ class ModerationTargetUnavailable(DCInsideError):
 
 def _request(
     session: requests.Session, method: str, url: str, *, context="관리 페이지",
-    direct_block=False, post_block=False, bump=False, delete_post=False, delete_comment=False, flair=False, **kwargs,
+    direct_block=False, post_block=False, bump=False, delete_post=False, delete_comment=False, flair=False, release=False, concept=False, **kwargs,
 ):
     permitted_post = POST_BLOCK if post_block else DIRECT_BLOCK if direct_block else LOGIN_ACTION
     if delete_comment:
         permitted_post = COMMENT_DELETE
     if flair:
         permitted_post = POST_FLAIR
+    if release or concept:
+        permitted_post = RELEASE if release else CONCEPT
     allowed = BUMP_URLS if bump else POST_DELETE_URLS if delete_post else {permitted_post}
     if method != "GET" and (method != "POST" or url not in allowed):
         raise DCInsideError("허용되지 않은 관리 요청입니다.")
@@ -215,7 +219,7 @@ def _block_identity(account: str):
     return re.search(r"\(\s*([^()\s]+)\s*\)(?:\s*\+\s*IP)?$", account)
 
 
-def _read_block_rows(html: str, user_id: str | None, nickname: str | None) -> list[dict]:
+def _read_block_rows(html: str, user_id: str | None, nickname: str | None, *, controls=False) -> list[dict]:
     soup = soup_of(html)
     for table in soup.find_all("table"):
         headers = table.find_all("th")
@@ -238,6 +242,9 @@ def _read_block_rows(html: str, user_id: str | None, nickname: str | None) -> li
             continue
         if len(cells) != len(headers):
             raise DCInsideError("차단 목록의 열 구성이 바뀌었습니다.")
+        if controls:
+            buttons = row.select(".blockstate button[onclick]:not([disabled])")
+            action = buttons[0]["onclick"] if len(buttons) == 1 else ""
         for cell in cells:
             for control in cell.select("button, input, [role=button]"):
                 control.decompose()
@@ -253,6 +260,9 @@ def _read_block_rows(html: str, user_id: str | None, nickname: str | None) -> li
         if nickname is not None and displayed_nickname.casefold() != nickname.casefold():
             continue
         record["status"] = re.sub(r"^(차단\s*중)\s*해제$", r"\1", record["status"])
+        if controls:
+            match = re.fullmatch(r"set_avoid\(this,\s*'R',\s*'([1-9][0-9]*)',\s*0\);?", action.strip())
+            record["release"] = match[1] if match else None
         records.append(record)
     return records
 
@@ -662,7 +672,7 @@ def _block_batches(user_ids: tuple[str, ...]) -> list[list[str]]:
     return batches
 
 
-def _block_history_pages(session, base_params: dict, page_limit: int, *, first_page=None, user_id=None):
+def _block_history_pages(session, base_params: dict, page_limit: int, *, first_page=None, user_id=None, controls=False):
     expected_url = urlsplit(BLOCK_LIST)
     seen_records = set()
     for number in range(1, page_limit + 1):
@@ -677,7 +687,7 @@ def _block_history_pages(session, base_params: dict, page_limit: int, *, first_p
         ):
             raise DCInsideError("요청한 차단 목록 페이지가 열리지 않았습니다.")
 
-        records = _read_block_rows(page.text, user_id, None)
+        records = _read_block_rows(page.text, user_id, None, **({"controls": True} if controls else {}))
         record_ids = tuple((r["record_id"], r["account"], r["processed_at"]) for r in records)
         if record_ids and record_ids in seen_records:
             raise DCInsideError("차단 목록에서 같은 검색 결과가 반복됩니다.")

@@ -633,3 +633,8 @@ dcinside moderation comments lobotomycorporation 글번호
 - `moderation_list_posts(gallery, page=1)`은 지정한 한 페이지를 반환합니다.
 - `moderation_read_post(gallery, post_id)`는 본문과 글 정보를 반환합니다.
 - `moderation_read_comments(gallery, post_id, limit=30, offset=0)`은 한 번에 최대 100개를 반환합니다. 다음 구간은 결과의 `next_offset`을 사용합니다. null이면 마지막 구간입니다.
+
+### 마이너 갤러리 관리
+- `dcinside moderation unblock GALLERY --user-id USER_ID --check`로 정확히 한 건인 활성 계정 차단을 확인합니다.
+- `dcinside moderation concept GALLERY 123 --up --check`로 개념글 등록 가능 여부를 확인합니다. 내리기는 `--down`입니다.
+- 실제 변경은 `--check`를 빼고 확인을 입력합니다. `--silent`는 최종 확인도 생략합니다. 변경 후 상태를 다시 조회하며 미확인 시 자동 재전송하지 않습니다.
