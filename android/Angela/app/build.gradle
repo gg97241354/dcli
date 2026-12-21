@@ -1,0 +1,29 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'kr.angela.lite'
+    compileSdk 36
+    defaultConfig {
+        applicationId "kr.angela.lite"
+        minSdk 28
+        targetSdk 36
+        versionCode 100
+        versionName "1.0.0"
+    }
+    flavorDimensions += 'dataset'
+    productFlavors {
+        community { dimension 'dataset' }
+        personal { dimension 'dataset' }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes { release { minifyEnabled false } }
+    packaging { resources.excludes += ['META-INF/versions/**/module-info.class'] }
+}
+dependencies {
+    implementation 'org.jsoup:jsoup:1.24.1'
+    implementation 'com.google.code.gson:gson:2.15.0'
+    testImplementation 'junit:junit:4.13.2'
+}

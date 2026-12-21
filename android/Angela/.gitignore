@@ -1,0 +1,16 @@
+**/build/
+.gradle/
+.idea/
+local.properties
+app/src/personal/
+*.keystore
+*.jks
+*.apk
+*.angela
+*.sqlite*
+*.idsig
+*.p12
+*.env
+*.key
+*.pass
+__pycache__/
